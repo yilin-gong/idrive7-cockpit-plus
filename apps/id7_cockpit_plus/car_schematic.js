@@ -362,9 +362,29 @@ function renderCarSchematic() {
     };
 }
 
+/**
+ * The schematic is a constant image: rendering it costs ~300 ms on a desktop core (over a second on the head
+ * unit), on the main thread, the first time the TPMS view or a tyre alert shows. car_schematic_baked.js holds
+ * the same pixels (checked by test/run_tests.js); inflating them takes under 1 ms. Render only if it is missing
+ * or does not match.
+ */
+function loadBakedSchematic() {
+    try {
+        const baked = require('./car_schematic_baked');
+        if (!baked || baked.w !== CAR_SCHEMATIC_W || baked.h !== CAR_SCHEMATIC_H || typeof baked.b64 !== 'string') return null;
+        const raw = require('zlib').inflateRawSync(Buffer.from(baked.b64, 'base64'));
+        if (raw.length !== CAR_SCHEMATIC_W * CAR_SCHEMATIC_H * 4) return null;
+        const d = new Uint8ClampedArray(raw.length);
+        d.set(raw);
+        return { w: CAR_SCHEMATIC_W, h: CAR_SCHEMATIC_H, d, frontAxleY: CAR_FRONT_AXLE_Y, rearAxleY: CAR_REAR_AXLE_Y };
+    } catch (e) {
+        return null;
+    }
+}
+
 function getCarTopSchematic() {
     if (cachedSchematic) return cachedSchematic;
-    cachedSchematic = renderCarSchematic();
+    cachedSchematic = loadBakedSchematic() || renderCarSchematic();
     return cachedSchematic;
 }
 
@@ -374,4 +394,6 @@ module.exports = {
     CAR_FRONT_AXLE_Y,
     CAR_REAR_AXLE_Y,
     getCarTopSchematic,
+    loadBakedSchematic,
+    renderCarSchematic,
 };

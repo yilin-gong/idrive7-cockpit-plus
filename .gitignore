@@ -7,6 +7,7 @@ bench/.data/
 .emu-data/
 preview/emu/
 __pycache__/
+v8cache/
 *.pyc
 .DS_Store
 

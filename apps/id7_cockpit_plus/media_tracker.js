@@ -7,7 +7,7 @@
  */
 
 const fs = require('fs');
-const { decodeCoverThumb, MAX_BYTES } = require('./image_decode');
+const { decodeCoverThumb, decodeCoverThumbAsync, MAX_BYTES } = require('./image_decode');
 const { foldAscii } = require('./hud_nav_renderer');
 
 const COVER_SIDE = 176;
@@ -155,9 +155,19 @@ function cleanMediaText(raw, maxLen) {
     return kept.length > lim ? (kept.slice(0, lim - 3).trim() + '...') : kept;
 }
 
+/** Which delivery path a cover came from: CarPlay/AA MediaPlayer metadata, the HMI cover file, or HMI bytes. */
+function coverChannel(hintKey) {
+    const k = String(hintKey || '');
+    if (k.indexOf('mp:') === 0) return 'mp';
+    if (k.indexOf('file:') === 0) return 'file';
+    return 'hmi';
+}
+
 function extractMetaValue(v, depth) {
     if (typeof v === 'string') return v.replace(/\0/g, '').trim();
     if (!isObj(v) || depth > 3) return '';
+    // raw bytes (an inline cover) hold no text: Object.keys() would list every byte index (350k for a 350 KB JPEG)
+    if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return '';
     if (typeof v.stringValue === 'string') return v.stringValue.replace(/\0/g, '').trim();
     const keys = Object.keys(v);
     for (let i = 0; i < keys.length; i++) {
@@ -583,6 +593,9 @@ class MediaTracker {
         this._coverFileRetryTimer = null;
         this._hmiEmptyRefetchTimer = null;
         this._decodeSeq = 0;
+        this._decodeJob = null;
+        this._decodeKey = '';
+        this._decodeSrc = '';
         this._coverFileSeq = 0;
         this._hmiSub = null;
         this._mpSub = null;
@@ -614,9 +627,18 @@ class MediaTracker {
         }
     }
 
+    /** The cached cover for key, moved to the front (most recently shown); null if not cached. */
     _cacheGet(key) {
         for (let i = 0; i < this.coverCache.length; i++) {
-            if (this.coverCache[i].key === key) return this.coverCache[i].cover;
+            if (this.coverCache[i].key === key) {
+                const e = this.coverCache[i];
+                if (i > 0) {
+                    this.coverCache.splice(i, 1);
+                    this.coverCache.unshift(e);
+                    this._trimBackdrops(e.cover);
+                }
+                return e.cover;
+            }
         }
         return null;
     }
@@ -624,6 +646,18 @@ class MediaTracker {
     _cachePut(key, cover) {
         this.coverCache.unshift({ key, cover });
         if (this.coverCache.length > 8) this.coverCache.length = 8;
+        this._trimBackdrops(this.cover);
+    }
+
+    _trimBackdrops(keep) {
+        // the 1.1 MB wing backdrop built for a cover stays only with the two most recently shown covers (176 px thumbs stay)
+        for (let i = 2; i < this.coverCache.length; i++) {
+            const c = this.coverCache[i].cover;
+            if (c && c._backdrop && c !== this.cover && c !== keep) {
+                c._backdrop = null;
+                c._backdropKey = '';
+            }
+        }
     }
 
     _cancelCoverTimers() {
@@ -727,8 +761,23 @@ class MediaTracker {
         this._coverPending = false;
         this._cancelCoverTimers();
         this._coverUpdatedAt = Date.now();
+        const src = coverChannel(_hintKey);
         const cached = this._cacheGet(key);
         if (cached) {
+            // the same source moved on to a cover we already have: its decode still queued or running for the
+            // previous delivery must not replace it. A pending decode from the other source is left to finish.
+            if (this._decodeSrc === src && (this._decodeTimer || this._decodeJob)) {
+                this._decodeSeq++;
+                this._decodeKey = '';
+                if (this._decodeTimer) {
+                    clearTimeout(this._decodeTimer);
+                    this._decodeTimer = null;
+                }
+                if (this._decodeJob) {
+                    this._decodeJob.cancel();
+                    this._decodeJob = null;
+                }
+            }
             const changed = this.cover !== cached;
             this.cover = cached;
             if (changed) {
@@ -737,15 +786,21 @@ class MediaTracker {
             }
             return true;
         }
+        // the same bytes again while their decode is still queued or running (poll, repeated notification): keep it
+        if (!syncDecode && key === this._decodeKey && (this._decodeTimer || this._decodeJob)) return true;
         const seq = ++this._decodeSeq;
+        this._decodeKey = syncDecode ? '' : key;
+        this._decodeSrc = src;
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
             this._decodeTimer = null;
         }
-        const runDecode = () => {
-            this._decodeTimer = null;
+        if (this._decodeJob) {
+            this._decodeJob.cancel();
+            this._decodeJob = null;
+        }
+        const applyThumb = (thumb) => {
             if (this._stopped || seq !== this._decodeSeq) return false;
-            const thumb = decodeCoverThumb(buf, COVER_SIDE);
             if (!thumb) return false;
             thumb.id = key;
             this._cachePut(key, thumb);
@@ -757,7 +812,20 @@ class MediaTracker {
             this._notifyMediaChange('cover');
             return true;
         };
-        if (syncDecode) return runDecode();
+        if (syncDecode) {
+            if (this._stopped) return false;
+            return applyThumb(decodeCoverThumb(buf, COVER_SIDE));
+        }
+        // 60 ms debounce (chunk bursts, repeated notifications), then decode in event-loop slices
+        const runDecode = () => {
+            this._decodeTimer = null;
+            if (this._stopped || seq !== this._decodeSeq) return;
+            this._decodeJob = decodeCoverThumbAsync(buf, COVER_SIDE, (thumb) => {
+                this._decodeJob = null;
+                this._decodeKey = '';
+                applyThumb(thumb);
+            });
+        };
         this._decodeTimer = setTimeout(runDecode, 60);
         if (this._decodeTimer && typeof this._decodeTimer.unref === 'function') this._decodeTimer.unref();
         return true;
@@ -1715,6 +1783,10 @@ class MediaTracker {
         if (this._decodeTimer) {
             clearTimeout(this._decodeTimer);
             this._decodeTimer = null;
+        }
+        if (this._decodeJob) {
+            this._decodeJob.cancel();
+            this._decodeJob = null;
         }
         if (this._hmiEmptyTimer) {
             clearTimeout(this._hmiEmptyTimer);

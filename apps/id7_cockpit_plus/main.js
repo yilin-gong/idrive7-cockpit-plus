@@ -9,6 +9,8 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no dependencies.
  */
 
+// First: later requires (kit, renderer, signals) then load from the V8 code cache (see code_cache.js)
+try { require('./code_cache').install(__dirname); } catch (e) { /* modules compile as usual */ }
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { t: tr, getLanguage, setLanguage, getLanguageInfo } = require('./kit/i18n');
@@ -341,7 +343,15 @@ function createBackgroundRuntime(bg) {
     function syncLaneAnimTimer(active) {
         if (active && !laneAnimTimer) {
             laneAnimTimer = setInterval(() => {
-                try { state.tick(Date.now(), false); } catch (e) { log.warn('anim tick: ' + (e.message || e)); }
+                try {
+                    const now = Date.now();
+                    const hn = hub.snapshot(now).hudNav;
+                    if (hn && hn.laneAnimating && typeof renderer.renderLaneFast === 'function' && settings.get('enabled') !== false) {
+                        renderer.renderLaneFast(hn, settings.values);
+                    } else {
+                        state.tick(now, false);   // last frame (and the timer's stop) through the full tick
+                    }
+                } catch (e) { log.warn('anim tick: ' + (e.message || e)); }
             }, 50);
             if (laneAnimTimer && typeof laneAnimTimer.unref === 'function') laneAnimTimer.unref();
         } else if (!active && laneAnimTimer) {
@@ -397,7 +407,7 @@ function createBackgroundRuntime(bg) {
         try {
             if (settings.get('enabled') === false) return;
             if (hub.mediaTracker && typeof renderer.renderMediaFast === 'function') {
-                const snap = hub.mediaTracker.snapshot(now, Boolean(settings.get('demoMode')));
+                const snap = hub.mediaTracker.snapshot(now, hub.isDemoActive());
                 const handled = renderer.renderMediaFast(snap, settings.values, now);
                 syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
                 if (!handled && renderer._lastMediaCtx && renderer._lastMediaCtx.panelAllowed &&

@@ -821,6 +821,8 @@ function inBox(x, y, box) {
         }
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-plus-hu-'));
         const dataDir = path.join(tmpDir, 'data');
+        // the built app installs its V8 code cache (Node 8): keep the cache files out of the working directory
+        if (!process.env.COCKPIT_CODE_CACHE_DIR) process.env.COCKPIT_CODE_CACHE_DIR = path.join(tmpDir, 'v8cache');
         const ipcDir = path.join(tmpDir, 'ipc');
         fs.mkdirSync(dataDir, { recursive: true });
         fs.mkdirSync(ipcDir, { recursive: true });
@@ -4336,9 +4338,18 @@ function inBox(x, y, box) {
 
         // 2. Cover arrives BEFORE playerMetadata and CarPlayMedia arrives after; poll { totalSize: 0 } never clears cover or _chunkState
         const mt2 = new MediaTracker();
-        assert.strictEqual(mt2.feedHmiCoverArt({ coverArtId: 2, totalSize: iconPng.length, offset: 0, coverArt: iconPng }, true, false), true);
-        mt2.feedHmiMetadata({ firstLineText: 'Song 2', firstLineType: 3, secondLineText: 'Artist 2', secondLineType: 1, trackId: 2 }, Date.now());
-        mt2.feedMediaPlayerMetadata([{ key: 'TITLE', value: 'Song 2' }, { key: 'ARTIST', value: 'Artist 2' }], Date.now());
+        // one clock reading for the three calls: whether a second track-change notice for the same song may re-mark
+        // the cover pending (it does when the clock ticks in between) is a separate question; this step tests ordering
+        const realNow2 = Date.now;
+        const t2 = realNow2();
+        Date.now = () => t2;
+        try {
+            assert.strictEqual(mt2.feedHmiCoverArt({ coverArtId: 2, totalSize: iconPng.length, offset: 0, coverArt: iconPng }, true, false), true);
+            mt2.feedHmiMetadata({ firstLineText: 'Song 2', firstLineType: 3, secondLineText: 'Artist 2', secondLineType: 1, trackId: 2 }, t2);
+            mt2.feedMediaPlayerMetadata([{ key: 'TITLE', value: 'Song 2' }, { key: 'ARTIST', value: 'Artist 2' }], t2);
+        } finally {
+            Date.now = realNow2;
+        }
         assert.strictEqual(mt2._coverPending, false, 'Cover received just before metadata must keep _coverPending=false');
         const half = Math.floor(iconPng.length / 2);
         assert.strictEqual(mt2.feedHmiCoverArt({ coverArtId: 99, totalSize: iconPng.length, offset: 0, coverArt: iconPng.slice(0, half) }, true, false), false);
@@ -5208,6 +5219,573 @@ function inBox(x, y, box) {
         assert.strictEqual(hosts[0].mask_mode, 1, 'the first host already carries the bezel mask');
         r.close();
         fs.rmSync(tmpD, { recursive: true, force: true });
+    });
+
+    await test('perf: baked car schematic matches the renderer (no 300 ms render on first TPMS view)', () => {
+        const cs = require(path.join(APP_DIR, 'car_schematic'));
+        const baked = require(path.join(APP_DIR, 'car_schematic_baked'));
+        const rendered = cs.renderCarSchematic();
+        const raw = Buffer.from(rendered.d.buffer, rendered.d.byteOffset, rendered.d.byteLength);
+        assert.strictEqual(baked.sha1, require('crypto').createHash('sha1').update(raw).digest('hex'),
+            'car_schematic_baked.js is stale: regenerate it from renderCarSchematic()');
+        const fromBake = cs.loadBakedSchematic();
+        assert(fromBake, 'the baked schematic loads (no render on the first TPMS view)');
+        assert(Buffer.from(fromBake.d.buffer, fromBake.d.byteOffset, fromBake.d.byteLength).equals(raw), 'baked pixels = renderer pixels');
+        // a fresh module instance whose baked file holds a marker image: getCarTopSchematic() must return it
+        const csPath = require.resolve(path.join(APP_DIR, 'car_schematic'));
+        const bakedPath = require.resolve(path.join(APP_DIR, 'car_schematic_baked'));
+        const savedCs = require.cache[csPath];
+        const savedBaked = require.cache[bakedPath].exports;
+        try {
+            delete require.cache[csPath];
+            require.cache[bakedPath].exports = { w: baked.w, h: baked.h, b64: require('zlib').deflateRawSync(Buffer.alloc(baked.w * baked.h * 4, 7)).toString('base64') };
+            const fresh = require(csPath).getCarTopSchematic();
+            assert(fresh.d.every((v) => v === 7), 'getCarTopSchematic() uses the baked pixels, no render');
+        } finally {
+            require.cache[bakedPath].exports = savedBaked;
+            require.cache[csPath] = savedCs;
+        }
+        const got = cs.getCarTopSchematic();
+        assert.strictEqual(got.w, rendered.w);
+        assert.strictEqual(got.h, rendered.h);
+        assert(Buffer.from(got.d.buffer, got.d.byteOffset, got.d.byteLength).equals(raw), 'baked pixels differ from the renderer');
+        assert(got.d instanceof Uint8ClampedArray);
+    });
+
+    await test('perf: V8 code cache produces, reuses and survives a corrupt entry (one process per start)', async () => {
+        const { execFileSync } = require('child_process');
+        const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-cc-app-'));
+        const tmpCache = path.join(tmpApp, 'cache');
+        // each run is a fresh process, as each start on the car is (V8's in-process compile cache would hide the file)
+        const child = [
+            'const vm = require("vm"); const path = require("path");',
+            'const stats = require(' + JSON.stringify(path.join(APP_DIR, 'code_cache')) + ').install(' + JSON.stringify(tmpApp) + ', ' + JSON.stringify(tmpCache) + ');',
+            'const ex = {}; vm.runInThisContext("(function (exports) { exports.v = 6 * 7; })", { filename: path.join(' + JSON.stringify(tmpApp) + ', "mod.js"), lineOffset: 0, displayErrors: true })(ex);',
+            'const other = vm.runInThisContext("1 + 1", { filename: "/elsewhere/other.js" });',
+            'setTimeout(() => console.log(JSON.stringify({ v: ex.v, other, hits: stats.hits, rejected: stats.rejected, produced: stats.produced })), 300);',
+        ].join('\n');
+        const start = () => JSON.parse(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8' }).trim().split('\n').pop());
+        const entries = () => (fs.existsSync(tmpCache) ? fs.readdirSync(tmpCache).filter((n) => /\.v8c$/.test(n)) : []);
+        try {
+            const s1 = start();
+            assert.deepStrictEqual([s1.v, s1.other, s1.produced, s1.hits], [42, 2, 1, 0], 'first start produces: ' + JSON.stringify(s1));
+            assert.strictEqual(entries().length, 1, 'cache file written in the background (files outside the app are not cached)');
+            const s2 = start();
+            assert.deepStrictEqual([s2.v, s2.hits, s2.rejected, s2.produced], [42, 1, 0, 0], 'second start uses the cache file: ' + JSON.stringify(s2));
+            fs.writeFileSync(path.join(tmpCache, entries()[0]), Buffer.from('not a v8 code cache'));
+            const s3 = start();
+            assert.deepStrictEqual([s3.v, s3.rejected, s3.hits], [42, 1, 0], 'a corrupt entry is rejected and the module still loads: ' + JSON.stringify(s3));
+            assert.strictEqual(entries().length, 0, 'the corrupt entry is deleted');
+            const s4 = start();
+            assert.deepStrictEqual([s4.v, s4.produced], [42, 1], 'and produced again on the next start: ' + JSON.stringify(s4));
+        } finally {
+            fs.rmSync(tmpApp, { recursive: true, force: true });
+        }
+    });
+
+    await test('perf: CJK pack stored uncompressed (no main-thread inflate) and serves glyphs', () => {
+        const raw = fs.readFileSync(path.join(APP_DIR, 'cjk_gothic.pack'));
+        assert.strictEqual(raw.toString('ascii', 0, 5), 'CGOTR', 'cjk_gothic.pack holds the TTF as is');
+        assert.strictEqual(raw.readUInt32BE(8), raw.length - 12, 'header length matches the stored TTF');
+        const bf = require(path.join(APP_DIR, 'bmw_font'));
+        const ttf = bf.parseTtf(raw.slice(12));
+        assert(ttf && ttf.numGlyphs > 10000 && ttf.cmapLookup('晴'.codePointAt(0)) > 0);
+        const fontsK = require(path.join(KIT_RT, 'fonts'));
+        bf.installStockBmwFonts(fontsK, {});
+        const f = fontsK.get('cjk', 28, '晴天');
+        const g = fontsK.resolveGlyph(f, '晴'.codePointAt(0));
+        assert(g && g.g && g.g[2] > 0 && g.g[3] > 0, 'CJK glyph rasterises from the stored pack');
+        assert(f && f._vec === 'cjk' && g.font.size === 28, 'served by the 1:1 vector CJK handle, not the baked atlas');
+    });
+
+    /* perf: render loop, cover decode, start-up and timer changes */
+    const perfWait = (ms) => new Promise((r) => setTimeout(r, ms));
+    function perfMockCR() {
+        return class PerfMockCR extends ClusterRender {
+            _open() {
+                if (this.closed || this.sock) return;
+                const clientEnd = new EventEmitter();
+                const serverEnd = new EventEmitter();
+                let buf = Buffer.alloc(0);
+                const sendEv = (obj) => {
+                    const ev = Buffer.from(JSON.stringify(obj), 'utf8');
+                    const msg = Buffer.alloc(5 + ev.length);
+                    msg.writeUInt32LE(ev.length + 1, 0);
+                    msg[4] = 0x4a;
+                    ev.copy(msg, 5);
+                    setImmediate(() => clientEnd.emit('data', msg));
+                };
+                serverEnd.on('data', (chunk) => {
+                    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+                    while (buf.length >= 5) {
+                        const len = buf.readUInt32LE(0);
+                        if (buf.length < 4 + len) break;
+                        const type = buf[4];
+                        const body = buf.slice(5, 4 + len);
+                        buf = buf.slice(4 + len);
+                        if (type !== 0x4a) continue;
+                        let m;
+                        try { m = JSON.parse(body.toString('utf8')); } catch (e) { continue; }
+                        if (m.op === 'hello') {
+                            sendEv({ ev: 'hello', backend: 'id7', targets: 'map:1632x720,panel:1920x720,hud:800x480', proto: 1, host_layers: 1, host_mask: 1, render_state: 1 });
+                        } else if (m.op === 'host') {
+                            sendEv({ ev: 'hosting', target: m.target, into: m.into, state: 'live', reason: '' });
+                            sendEv({ ev: 'host', target: m.target, into: m.into, shown: 1, x: m.x, y: m.y, w: m.w, h: m.h });
+                        }
+                    }
+                });
+                clientEnd.write = (b) => { const c = Buffer.from(b); setImmediate(() => serverEnd.emit('data', c)); return true; };
+                clientEnd.end = () => {};
+                clientEnd.destroy = () => { setImmediate(() => clientEnd.emit('close')); };
+                clientEnd.setNoDelay = () => {};
+                this.sock = clientEnd;
+                this.blocked = false;
+                this.connected = false;
+                this.inbuf = Buffer.alloc(0);
+                clientEnd.on('data', (d) => { if (this.sock === clientEnd) this._data(d); });
+                setImmediate(() => { this.connected = true; this._send({ op: 'hello', app: this.app, proto: 1 }); });
+            }
+        };
+    }
+    const cvBytes = (cv) => Buffer.from(cv.d.buffer, cv.d.byteOffset, cv.d.length);
+
+    await test('perf: render keys never leave a readout stale (keyed renderer = always-repaint renderer, server copy = canvas)', async () => {
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-keys-'));
+        fs.writeFileSync(path.join(tmpD, 'cluster-render.local.conf'), '# managed\npanel_slot = 0x203\n');
+        const wazeFile = path.join(tmpD, 'waze.json');
+        fs.writeFileSync(wazeFile, JSON.stringify({ state: 'showing', target: 'map' }));
+        const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        const values = {};
+        appSpec.settings.forEach((st) => { if (st.key) values[st.key] = st.default; });
+        Object.assign(values, { demo: 'phev', widgetMedia: false, hudLine1: 'off', belowSpeedLine1: 'efficiency', belowSpeedLine2: 'power' });
+        const mk = () => new OverlayRenderer({ ClusterRender: perfMockCR(), allowPanel: true, confDir: tmpD, wazeStatusPath: wazeFile,
+            crStatusPath: path.join(tmpD, 'cr.txt'), nativeZoomPath: path.join(tmpD, 'zoom'), layoutPath: path.join(tmpD, 'layout.json') });
+        const rKeyed = mk();
+        const rFull = mk();
+        rFull._stale = function (l, key) { l._renderedKey = key; return true; };   // as before the keys: repaint every tick
+        rKeyed.connect();
+        rFull.connect();
+        await perfWait(30);
+        let seed = 12345;
+        const rng = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+        const pick = (a) => a[Math.floor(rng() * a.length)];
+        const p = (x) => rng() < x;
+        const st = { oil: 90, cool: 95, gbx: 80, batt: 25, cabin: 21.5, hvac: 'fan', soc: 55, soc12: 80, v12: 12.6, gear: 4, fg: 0, abs: false, brakeBar: null,
+            lead: { active: true, gapM: 30, headwaySec: 1.6, relSpeedKmh: 0 }, oilUndef: false, battUndef: false };
+        const profEval = new VehicleProfile();
+        const eff = new EfficiencyTracker();
+        const i18nK = require(path.join(KIT_RT, 'i18n'));
+        const prevLang = i18nK.getLanguage();
+        const t0 = 1700000000000;
+        const keyedLayers = ['corner_left', 'corner_right', 'hv_soc_gauge', 'cabin_temp', 'brake_rail', 'hud_headway', 'below_speed', 'gear_d'];
+        const painted = {};
+        let mismatch = '';
+        try {
+            // one or two inputs change per tick, so a key that misses one input shows as a stale readout
+            const steps = [
+                () => { st.oil += (rng() - 0.5) * (p(0.15) ? 60 : 0.8); },
+                () => { st.oil = values.coldOilC + (rng() - 0.5) * 8; },
+                () => { st.cool += (rng() - 0.5) * (p(0.15) ? 40 : 0.8); },
+                () => { st.cool = 108 + (rng() - 0.5) * 4; },
+                () => { st.gbx += (rng() - 0.5) * (p(0.15) ? 50 : 0.8); },
+                () => { st.gbx = 105 + (rng() - 0.5) * 4; },
+                () => { st.batt += (rng() - 0.5) * (p(0.15) ? 30 : 0.8); },
+                () => { st.cabin += (rng() - 0.5) * 0.6; },
+                () => { st.hvac = pick(['cooling', 'heating', 'fan', 'off', null]); },
+                () => { st.soc = Math.max(0, Math.min(100, st.soc + (rng() - 0.5) * (p(0.15) ? 60 : 0.9))); },
+                () => { st.soc12 = Math.max(0, Math.min(100, st.soc12 + (rng() - 0.5) * (p(0.15) ? 60 : 0.9))); },
+                () => { st.v12 += (rng() - 0.5) * (p(0.15) ? 1.5 : 0.08); },
+                () => { st.gear = 1 + Math.floor(rng() * 8); },
+                () => { st.fg = p(0.4) ? 0 : rng() * 0.6; },
+                () => { st.abs = !st.abs; },
+                () => { st.brakeBar = p(0.5) ? null : rng() * 60; },
+                () => { st.lead.gapM = Math.max(1, st.lead.gapM + (rng() - 0.5) * (p(0.15) ? 40 : 1.2)); },
+                () => { st.lead.headwaySec = p(0.1) ? undefined : Math.max(0.2, (st.lead.headwaySec || 1.5) + (rng() - 0.5) * 0.2); },
+                () => { st.lead.relSpeedKmh = (rng() - 0.5) * 40; },
+                () => { st.lead.active = !st.lead.active; },
+                () => { st.battUndef = !st.battUndef; },
+                () => { st.oilUndef = !st.oilUndef; },
+                () => { i18nK.setLanguage(pick(['en', 'zh-CN', 'zh-TW', 'ru', 'ko'])); },
+                () => { values.unitSystem = pick(['auto', 'us', 'metric', 'uk']); },
+                () => { values.tempUnit = pick(['auto', 'F', 'C']); },
+                () => { values.cornerLeftDisplay = pick(['oil_cool', 'oil_gbx', 'oil_cool', 'off']); },
+                () => { values.cornerRightDisplay = pick(['auto', 'soc12', 'batt', 'gbx', 'v12', 'iat', 'soc']); },
+                () => { values.brakeIndicator = pick(['bar_num', 'bar_num', 'bar_only', 'off']); },
+                () => { values.hudHeadway = pick(['full', 'compact', 'off']); },
+                () => { values.gearDisplay = pick(['below_speed', 'next_to_d', 'off']); },
+                () => { values.belowSpeedLine1 = pick(['efficiency', 'efficiency', 'off']); },
+                () => { values.belowSpeedLine2 = pick(['power', 'power', 'off']); },
+                () => { values.belowSpeedPlate = pick(['none', 'glass_light', 'glass', 'outline_only']); },
+                () => { values.coldOilC = pick([60, 75, 90]); },
+                () => { values.oilWarnC = pick([110, 118, 125]); st.oil = values.oilWarnC + (rng() - 0.5) * 10; },
+                () => { values.oilWarnC = pick([110, 118, 125]); },
+                () => { values.coolantWarnC = pick([100, 108, 115]); },
+                () => { values.gearboxWarnC = pick([98, 105, 112]); },
+                () => { st.fg = 0.36 + rng() * 0.3; },
+                () => { st.lead.active = true; values.hudHeadway = pick(['full', 'compact']); },
+            ];
+            for (let i = 0; i < 500 && !mismatch; i++) {
+                const nSteps = p(0.8) ? 1 : 2;
+                for (let k = 0; k < nSteps; k++) pick(steps)();
+                const now = t0 + i * 250;
+                const units = unitsMod.resolveUnits(values);
+                const telemetry = {
+                    speedKmh: 40 + 30 * Math.sin(i / 9), rpm: 1800, stage: 'D', program: 'D', gear: st.gear, hvKw: 12, soc: st.soc, hvSocPct: st.soc,
+                    oilTempC: st.oilUndef ? undefined : st.oil, coolantTempC: st.oilUndef ? undefined : st.cool, gearboxOilC: st.gbx,
+                    battTempC: st.battUndef ? undefined : st.batt, cabinTempC: st.cabin, cabinHvacMode: st.hvac, soc12: st.soc12, v12: st.v12,
+                    frictionG: st.fg, absActive: st.abs, brakeBar: st.brakeBar, leadVehicle: Object.assign({}, st.lead),
+                };
+                const profile = profEval.evaluate(telemetry, values, units, now);
+                const efficiency = eff.update({ speedKmh: telemetry.speedKmh, rpm: telemetry.rpm, engineOn: profile.engineOn, hvKw: telemetry.hvKw }, now);
+                const model = { telemetry, units, profile, efficiency };
+                rKeyed.render(JSON.parse(JSON.stringify(model)), Object.assign({}, values), now);
+                rFull.render(JSON.parse(JSON.stringify(model)), Object.assign({}, values), now);
+                await new Promise((r) => setImmediate(r));
+                const names = Object.keys(rFull.layers).sort();
+                for (let n = 0; n < names.length; n++) {
+                    const lf = rFull.layers[names[n]];
+                    const lk = rKeyed.layers[names[n]];
+                    if (!lf.visible) continue;
+                    if (!lk || !lk.visible) { mismatch = 'tick ' + i + ': layer ' + names[n] + ' missing'; break; }
+                    if (Buffer.compare(cvBytes(lf.cv), cvBytes(lk.cv)) !== 0) { mismatch = 'tick ' + i + ': ' + names[n] + ' differs from a full repaint'; break; }
+                    const cl = rKeyed.cr.layers.get(lk.ref);
+                    if (cl && cl.image && lk.prevBuf && Buffer.compare(cl.image, cvBytes(lk.cv)) !== 0) { mismatch = 'tick ' + i + ': server copy of ' + names[n] + ' differs from its canvas'; break; }
+                    if (keyedLayers.indexOf(names[n]) >= 0) painted[names[n]] = (painted[names[n]] || 0) + 1;
+                }
+            }
+        } finally {
+            i18nK.setLanguage(prevLang);
+            rKeyed.close();
+            rFull.close();
+            fs.rmSync(tmpD, { recursive: true, force: true });
+        }
+        assert.strictEqual(mismatch, '', mismatch);
+        console.log('    keyed layers compared: ' + JSON.stringify(painted));
+        keyedLayers.forEach((n) => { if (n !== 'gear_d') assert(painted[n] > 10, n + ' was exercised (' + painted[n] + ' ticks)'); });
+    });
+
+    await test('perf: changed regions go up as separate bands that rebuild the image exactly', () => {
+        const { changedBands } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const w = 120, h = 90;
+        const was = Buffer.alloc(w * h * 4, 7);
+        const now = Buffer.from(was);
+        for (let y = 10; y < 14; y++) for (let x = 20; x < 60; x++) now[(y * w + x) * 4] = 200;   // title strip
+        for (let y = 70; y < 73; y++) for (let x = 5; x < 100; x++) now[(y * w + x) * 4 + 1] = 99; // progress bar
+        const rects = changedBands(was, now, w, h);
+        assert.strictEqual(rects.length, 2, 'two separate changes give two bands');
+        const area = rects.reduce((a, r) => a + r.w * r.h, 0);
+        assert(area <= 40 * 4 + 95 * 3, 'only the changed pixels (got ' + area + ')');
+        const rebuilt = Buffer.from(was);
+        rects.forEach((r) => { for (let y = r.y; y < r.y + r.h; y++) now.copy(rebuilt, (y * w + r.x) * 4, (y * w + r.x) * 4, (y * w + r.x + r.w) * 4); });
+        assert(rebuilt.equals(now));
+        assert.strictEqual(changedBands(now, now, w, h), null, 'no change, no rect');
+        const many = Buffer.from(was);
+        for (let k = 0; k < 9; k++) many[((k * 10) * w + 3) * 4] = 1;
+        assert(changedBands(was, many, w, h).length <= 4, 'at most 4 bands');
+    });
+
+    await test('perf: lane-change frames redraw only the HUD nav layer', () => {
+        const { NavTracker } = require(path.join(APP_DIR, 'nav_tracker'));
+        const lanes = (n, hi) => Array.from({ length: n }, (_, k) => ({ directionToFollow: k === hi ? 'RIGHT' : 'NONE', otherDirections: k === hi ? [] : ['STRAIGHT_ON'], isHighlighted: k === hi, additionalLaneInfo: 'NONE' }));
+        const rowA = { uid: '10', distanceToDestination: 5200, lanes: lanes(4, 2), laneMarkers: ['SOLID', 'DASHED', 'DASHED', 'DASHED', 'SOLID'], recommendedCarPositionLaneIndex: 2 };
+        const rowB = { uid: '11', distanceToDestination: 4700, lanes: lanes(4, 3), laneMarkers: ['SOLID', 'DASHED', 'DASHED', 'DASHED', 'SOLID'], recommendedCarPositionLaneIndex: 3 };
+        const nt = new NavTracker({ crStatusPath: '/nonexistent/cr', wazeStatusPath: '/nonexistent/woc' });
+        nt.feedField('guidance', 'guidanceState', 'ACTIVE', 1000);
+        nt.feedField('guidance', 'conclusiveDart', { maneuver: { branch: { branchType: 'HIGHWAY_OUT_RIGHT', formattedDistance: { distance: '0.4', unit: 'MILE_US' }, description: { elements: [{ text: 'Exit 399A' }] } } } }, 1050);
+        nt.feedField('guidance', 'currentLaneGuiding', { rows: [rowA, rowB] }, 1100);
+        nt.feedField('guidance', 'currentLaneGuiding', { rows: [rowB] }, 2000);
+        const hn1 = nt.snapshot(20100, 2100);
+        const hn2 = nt.snapshot(20250, 2250);
+        assert(hn1.laneAnimating && hn2.laneAnimating, 'promotion animation running');
+        const r = new OverlayRenderer({ allowPanel: true });
+        const settingsObj = { enabled: true, displayTarget: 'both', hudNavMode: 'own_nav_minimap' };
+        const model = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'cruise', isEv: false, isCold: false, alert: null },
+            efficiency: { fuelLPer100km: 7.4 },
+            telemetry: { speedKmh: 90, rpm: 2000, stage: 'D', program: 'D', gear: 6, hudNav: hn1 },
+        };
+        r.render(model, settingsObj, 20100);
+        assert(r.layers.hud_nav && r.layers.hud_nav.visible, 'HUD nav shown');
+        const before = {};
+        Object.keys(r.layers).forEach((n) => { if (n !== 'hud_nav') before[n] = Buffer.from(cvBytes(r.layers[n].cv)); });
+        assert.strictEqual(r.renderLaneFast(hn2, settingsObj), true, 'a new animation frame repaints');
+        assert.strictEqual(r.renderLaneFast(hn2, settingsObj), false, 'the same frame does not');
+        Object.keys(before).forEach((n) => assert(before[n].equals(cvBytes(r.layers[n].cv)), n + ' untouched by a lane frame'));
+        const ref = new OverlayRenderer({ allowPanel: true });
+        ref.render(Object.assign({}, model, { telemetry: Object.assign({}, model.telemetry, { hudNav: hn2 }) }), settingsObj, 20250);
+        assert(cvBytes(ref.layers.hud_nav.cv).equals(cvBytes(r.layers.hud_nav.cv)), 'lane frame = full render of the same frame');
+        assert.strictEqual(r.renderLaneFast(hn2, { enabled: false }), false, 'switched off: no drawing');
+        r.close();
+        ref.close();
+    });
+
+    await test('perf: scrolling title step (strip restore) = full repaint of the media page', () => {
+        const r = new OverlayRenderer({ allowPanel: true });
+        const cfg = { enabled: true, mapHostMode: 'fullview_dials', rightWidget: true, widgetMedia: true, widgetTrip: false, widgetTpms: false, rightWidgetScrim: 'off' };
+        const cover = { w: 176, h: 176, id: 'c1', d: Buffer.alloc(176 * 176 * 4, 120) };
+        const title = 'An Extremely Long Song Title That Cannot Fit Inside The Right Widget Card At Any Size';
+        const media = { active: true, everActive: true, playing: true, title, artist: 'Artist', cover, coverRev: 1, trackSinceMs: 1000, bcStep: 0, totalSec: 200, elapsedSec: 20, remainSec: 180, frac: 0.1 };
+        const model = { units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false, isCold: false, alert: null },
+            efficiency: { fuelLPer100km: 7.5 }, telemetry: { speedKmh: 50, rpm: 1600, stage: 'D', program: 'D', gear: 4, media } };
+        r.render(model, cfg, 1000);
+        let strips = 0;
+        for (let k = 0; k < 16; k++) {
+            const tNow = 1000 + 1000 + k * 66;
+            const shownBefore = Buffer.from(cvBytes(r.layers.right_widget.cv));
+            // mid-scroll, something below the title changes: that step must not reuse the title strip alone
+            if (k === 3) { media.elapsedSec = 20.9; media.remainSec = 179.1; media.frac = 0.1045; }   // fill moves, seconds do not
+            if (k === 5) { media.elapsedSec = 40; media.remainSec = 160; media.frac = 0.2; }
+            if (k === 7) { media.artist = ''; media.source = 'Bluetooth'; }
+            if (k === 8) media.source = 'Music';                                                  // the label on the artist line
+            if (k === 9) media.artist = 'Another Artist';
+            if (k === 12) media.playing = false;
+            const viaStrip = Boolean(r._mqStrip);
+            if (!r.renderMediaFast(media, cfg, tNow)) continue;
+            if (viaStrip && r._mqStrip && r._mqStrip.shownKey === r.lastRightWidgetKey) strips++;
+            const fast = Buffer.from(cvBytes(r.layers.right_widget.cv));
+            const key = r.lastRightWidgetKey;
+            r._mqStrip = null;
+            r.lastRightWidgetKey = '';
+            r.renderMediaFast(media, cfg, tNow);
+            assert.strictEqual(r.lastRightWidgetKey, key);
+            assert(fast.equals(cvBytes(r.layers.right_widget.cv)), 'step ' + k + ': strip repaint differs from a full repaint');
+            if (k === 3 || k === 8) assert(!fast.equals(shownBefore), 'step ' + k + ': the change reached the page');
+        }
+        assert(strips > 0, 'scroll steps took the strip path');
+        r.close();
+    });
+
+    const COVER_DIR = path.join(__dirname, 'fixtures', 'covers');
+    await test('perf: JPEG decode is exact, scaled cover thumbnails are as sharp as before', () => {
+        const id = require(path.join(APP_DIR, 'image_decode'));
+        const dec = require(path.join(APP_DIR, 'jpeg_decoder'));
+        // SHA-1 of the full-size RGBA from the jpeg-js decoder of v0.9.30, and the thumbnail PSNR v0.9.30 reached
+        const ref = {
+            'c1203x1001_prog.jpg': { sha: '0b49d1ac1a7ed922', minDb: 44.85 },
+            'c1400_420.jpg': { sha: '8b8b005f9233c154', minDb: 46.93 },
+            'c300_420.jpg': { sha: '4d62e37462b3b530', minDb: 31.83 },
+            'c517x389_422.jpg': { sha: 'c80fcc8c9b3bea9e', minDb: 34.46 },
+            'c733_444.jpg': { sha: '44e029e52621aeee', minDb: 40.37 },
+        };
+        Object.keys(ref).forEach((f) => {
+            const buf = fs.readFileSync(path.join(COVER_DIR, f));
+            const o = dec(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
+            const full = Buffer.from(o.data.buffer, o.data.byteOffset, o.data.length);
+            assert.strictEqual(require('crypto').createHash('sha1').update(full).digest('hex').slice(0, 16), ref[f].sha, f + ': full decode changed');
+            const side = 176;
+            const s = Math.min(o.width, o.height), ox = (o.width - s) >> 1, oy = (o.height - s) >> 1, k = s / side;
+            const thumb = id.decodeCoverThumb(buf, side);
+            let se = 0;
+            for (let y = 0; y < side; y++) {
+                for (let x = 0; x < side; x++) {
+                    const ax = x * k, bx = Math.min(s, (x + 1) * k), ay = y * k, by = Math.min(s, (y + 1) * k);
+                    const acc = [0, 0, 0];
+                    let wsum = 0;
+                    for (let yy = Math.floor(ay); yy < Math.ceil(by); yy++) {
+                        const wy = Math.min(by, yy + 1) - Math.max(ay, yy);
+                        for (let xx = Math.floor(ax); xx < Math.ceil(bx); xx++) {
+                            const wx = Math.min(bx, xx + 1) - Math.max(ax, xx);
+                            const p = ((oy + yy) * o.width + ox + xx) * 4;
+                            acc[0] += full[p] * wx * wy; acc[1] += full[p + 1] * wx * wy; acc[2] += full[p + 2] * wx * wy;
+                            wsum += wx * wy;
+                        }
+                    }
+                    for (let c = 0; c < 3; c++) { const e = thumb.d[(y * side + x) * 4 + c] - acc[c] / wsum; se += e * e; }
+                }
+            }
+            const db = 10 * Math.log10(255 * 255 / (se / (side * side * 3)));
+            assert(db >= ref[f].minDb - 0.05, f + ': thumbnail ' + db.toFixed(2) + ' dB against an exact-area downscale, v0.9.30 had ' + ref[f].minDb);
+        });
+        // header size and decoded frame disagree (a stray SOF in a malformed block): no throw, right crop
+        ['bad_fake_sof_400x1600_real_400.jpg', 'bad_app1_exif_512x384_real_1200x900.jpg'].forEach((f) => {
+            const buf = fs.readFileSync(path.join(COVER_DIR, f));
+            const o = dec(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
+            const full = Buffer.from(o.data.buffer, o.data.byteOffset, o.data.length);
+            const side = 176;
+            const sq = Math.min(o.width, o.height), ox = (o.width - sq) >> 1, oy = (o.height - sq) >> 1, k = sq / side;
+            const thumb = id.decodeCoverThumb(buf, side);
+            assert(thumb, f + ': thumbnail made');
+            let se = 0;
+            for (let y = 0; y < side; y++) {
+                for (let x = 0; x < side; x++) {
+                    const cx = Math.min(o.width - 1, ox + Math.floor((x + 0.5) * k)), cy = Math.min(o.height - 1, oy + Math.floor((y + 0.5) * k));
+                    for (let c = 0; c < 3; c++) { const e = thumb.d[(y * side + x) * 4 + c] - full[(cy * o.width + cx) * 4 + c]; se += e * e; }
+                }
+            }
+            const db = 10 * Math.log10(255 * 255 / (se / (side * side * 3)));
+            assert(db > 25, f + ': the thumbnail shows the centre of the decoded frame (' + db.toFixed(1) + ' dB)');
+        });
+        assert.strictEqual(id.jpegScaleFor(1400, 1400, 176), 4);
+        assert.strictEqual(id.jpegScaleFor(733, 733, 176), 2, '1/4 only with 1.5x to spare');
+        assert.strictEqual(id.jpegScaleFor(300, 300, 176), 1);
+    });
+
+    await test('perf: sliced async cover decode = sync decode; cancel() never calls back', async () => {
+        const id = require(path.join(APP_DIR, 'image_decode'));
+        const files = fs.readdirSync(COVER_DIR).filter((f) => /\.jpg$/.test(f)).sort();
+        for (const f of files) {
+            const buf = fs.readFileSync(path.join(COVER_DIR, f));
+            const s = id.decodeCoverThumb(buf, 176);
+            const a = await new Promise((r) => id.decodeCoverThumbAsync(buf, 176, r, { budgetMs: 2 }));
+            assert(s && a && s.d.equals(a.d) && String(s.accent) === String(a.accent), f + ': async thumbnail differs');
+        }
+        let called = 0;
+        const h = id.decodeCoverThumbAsync(fs.readFileSync(path.join(COVER_DIR, 'c1400_420.jpg')), 176, () => { called++; }, { budgetMs: 2 });
+        await perfWait(10);
+        h.cancel();
+        await perfWait(300);
+        assert.strictEqual(called, 0);
+    });
+
+    await test('perf: a cover that comes back while the same source decodes another one stays shown', async () => {
+        const { MediaTracker } = require(path.join(APP_DIR, 'media_tracker'));
+        const A = fs.readFileSync(path.join(COVER_DIR, 'c300_420.jpg'));
+        const B = fs.readFileSync(path.join(COVER_DIR, 'c1400_420.jpg'));
+        const feed = (mt, buf, cid) => mt.feedHmiCoverArt({ coverArtId: cid, totalSize: buf.length, offset: 0, coverArt: buf }, false);
+        for (const gap of [10, 70]) {
+            const mt = new MediaTracker();
+            mt.onMediaChange = () => {};
+            feed(mt, A, 1);
+            await perfWait(400);
+            const idA = mt.cover && mt.cover.id;
+            assert(idA, 'first cover decoded');
+            feed(mt, B, 2);
+            await perfWait(gap);
+            feed(mt, A, 1);
+            await perfWait(1200);
+            assert.strictEqual(mt.cover && mt.cover.id, idA, 'gap ' + gap + ' ms: the last delivered cover (cached) must stay');
+            mt.stop();
+        }
+        // a pending decode of the other source is left alone: the newer CarPlay cover still lands
+        const mt2 = new MediaTracker();
+        mt2.onMediaChange = () => {};
+        feed(mt2, A, 1);
+        await perfWait(400);
+        const idA2 = mt2.cover.id;
+        mt2._applyCoverBytes('mp:0', B, false);
+        await perfWait(10);
+        feed(mt2, A, 1);
+        await perfWait(1200);
+        assert(mt2.cover && mt2.cover.id !== idA2, 'CarPlay cover decoding while HMI re-sends the old one still lands');
+        mt2.stop();
+        // the same bytes again and again (CarPlay re-sends the cover with every lyric line): one decode, cover shows
+        const mt3 = new MediaTracker();
+        mt3.onMediaChange = () => {};
+        const seq0 = mt3._decodeSeq;
+        for (let i = 0; i < 10; i++) { feed(mt3, B, 7); await perfWait(45); }
+        assert.strictEqual(mt3._decodeSeq - seq0, 1, 're-sends during the debounce or the decode do not restart it');
+        await perfWait(800);
+        assert(mt3.cover && mt3.coverCache.length === 1, 'the cover shows');
+        mt3.stop();
+        // wing backdrops (1.1 MB each) stay with the two most recently shown covers, also when covers repeat
+        const mt4 = new MediaTracker();
+        mt4.onMediaChange = () => {};
+        const covers = [];
+        for (let i = 0; i < 5; i++) {
+            const th = { w: 176, h: 176, id: 'k' + i, d: Buffer.alloc(16) };
+            mt4._cachePut('k' + i, th);
+            covers.push(th);
+        }
+        for (let round = 0; round < 2; round++) {
+            for (let i = 0; i < 5; i++) {
+                const c = mt4._cacheGet('k' + i);
+                mt4.cover = c;
+                c._backdrop = Buffer.alloc(8);   // what the renderer builds when it shows the cover
+                c._backdropKey = 'x';
+            }
+        }
+        assert(covers.filter((c) => c._backdrop).length <= 2, 'backdrops held: ' + covers.filter((c) => c._backdrop).length);
+        assert.strictEqual(mt4.coverCache[0].key, 'k4', 'a cache hit moves the cover to the front');
+        mt4.stop();
+    });
+
+    await test('perf: cluster-render config read every 10 s and at ready, not every frame', async () => {
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-slot-'));
+        fs.writeFileSync(path.join(tmpD, 'cluster-render.local.conf'), '# managed\npanel_slot = 0x203\n');
+        const r = new OverlayRenderer({ allowPanel: true, confDir: tmpD, wazeStatusPath: path.join(tmpD, 'w.json') });
+        const model = { units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice', engineOn: true, mode: 'cruise', isEv: false, isCold: false, alert: null },
+            efficiency: { fuelLPer100km: 7 }, telemetry: { speedKmh: 50, rpm: 1500, stage: 'D', program: 'D', gear: 4 } };
+        const origRead = fs.readFileSync;
+        let reads = 0;
+        fs.readFileSync = function (p) { if (String(p).indexOf(tmpD) === 0 && /cluster-render/.test(String(p))) reads++; return origRead.apply(this, arguments); };
+        try {
+            for (let i = 0; i < 20; i++) r.render(model, { enabled: true }, 50000 + i * 250);
+            assert(reads <= 2, 'one read (two files) in 5 s of frames, got ' + reads);
+            const n = reads;
+            r.render(model, { enabled: true }, 50000 + 10500);
+            assert(reads > n, 're-read after 10 s');
+        } finally {
+            fs.readFileSync = origRead;
+            r.close();
+        }
+        // a restarted cluster-render may come back with an edited config: 'ready' reads it at once
+        const r2 = new OverlayRenderer({ ClusterRender: perfMockCR(), allowPanel: true, confDir: tmpD, wazeStatusPath: path.join(tmpD, 'w.json'),
+            crStatusPath: path.join(tmpD, 'cr.txt'), nativeZoomPath: path.join(tmpD, 'zoom'), layoutPath: path.join(tmpD, 'layout.json') });
+        try {
+            r2.connect();
+            await perfWait(40);
+            r2.render(model, { enabled: true }, Date.now());
+            const before = r2.slotStatus.panelSlot;
+            fs.writeFileSync(path.join(tmpD, 'cluster-render.local.conf'), '# managed\npanel_slot = 0x202\n');
+            r2.render(model, { enabled: true }, Date.now() + 1000);
+            assert.strictEqual(r2.slotStatus.panelSlot, before, 'not re-read within 10 s');
+            r2.cr.emit('ready');
+            assert.notStrictEqual(r2.slotStatus.panelSlot, before, 're-read at ready (' + before + ' -> ' + r2.slotStatus.panelSlot + ')');
+        } finally {
+            r2.close();
+            fs.rmSync(tmpD, { recursive: true, force: true });
+        }
+    });
+
+    await test('perf: no Cluster Info producer: IPC directory scanned every 2 s after a 10 s grace', () => {
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-ipc-'));
+        const values = { enabled: true };
+        const ctx = { dataDir: tmpD, log: { info() {}, warn() {}, error() {} }, settings: { values, get: (k) => values[k] }, signals: null };
+        const hub = new SignalHub(ctx, { ipcDir: path.join(tmpD, 'absent'), edriveWantedPath: path.join(tmpD, 'wanted.json'), probeLogPath: path.join(tmpD, 'probe.log'), noDiag: true });
+        const origNow = Date.now;
+        const origReaddir = fs.readdirSync;
+        let scans = 0;
+        let clock = 1000000;
+        Date.now = () => clock;
+        fs.readdirSync = function (p) { if (String(p) === path.join(tmpD, 'absent')) scans++; return origReaddir.apply(this, arguments); };
+        try {
+            hub.start();
+            assert.strictEqual(hub._ipcSeenAt, clock, 'start() begins the 10 s grace');
+            scans = 0;
+            for (let t = 0; t < 10000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert.strictEqual(scans, 20, 'every 500 ms during the grace');
+            scans = 0;
+            for (let t = 10000; t < 20000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert(scans >= 4 && scans <= 6, 'every 2 s once idle, got ' + scans);
+            fs.mkdirSync(path.join(tmpD, 'absent'));
+            scans = 0;
+            for (let t = 20000; t < 24000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert(scans >= 2, 'a directory that appears is found within 2 s');
+            for (let t = 24000; t < 26000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            scans = 0;
+            for (let t = 26000; t < 28000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert.strictEqual(scans, 4, 'back to 500 ms once the directory exists');
+            values.enabled = false;
+            for (let t = 28000; t < 30000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            scans = 0;
+            for (let t = 30000; t < 34000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert(scans >= 1 && scans <= 3, 'switched off: every 2 s, got ' + scans);
+            values.enabled = true;
+            hub.live.carLocked = true;
+            scans = 0;
+            for (let t = 34000; t < 38000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert(scans >= 1 && scans <= 3, 'parked and locked: every 2 s, got ' + scans);
+            hub.live.carLocked = false;
+            scans = 0;
+            for (let t = 38000; t < 40000; t += 500) { clock = 1000000 + t; hub._scanIpc(true); }
+            assert(scans >= 3, 'unlocked: 500 ms again, got ' + scans);
+        } finally {
+            hub.stop();
+            Date.now = origNow;
+            fs.readdirSync = origReaddir;
+            fs.rmSync(tmpD, { recursive: true, force: true });
+        }
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

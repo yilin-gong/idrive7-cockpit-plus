@@ -25,6 +25,7 @@ const EDRIVE_SHARED_DEFAULT = '/tmp/mgu-edrive.json';
 const PROBE_LOG_DEFAULT = '/tmp/cluster-metrics-probe.log';
 const PROBE_MAX_BYTES = 64 * 1024;
 const UDS_KW_KEEP_MS = 15000;
+const IPC_IDLE_SCAN_MS = 2000;   // no Cluster Info directory and nothing shared for 10 s: look every 2 s, not 500 ms
 const DSC_ECU = 0x29; // 41: G30 Brake ECU (DSC_G30N / DSC_G11 / IB_G05)
 
 function hexBytes(arr) {
@@ -2575,8 +2576,9 @@ class SignalHub {
         this.syncDemand(this.ctx.settings && this.ctx.settings.values ? this.ctx.settings.values : {}, this._demandExtra);
 
         // Poll /dev/shm/cluster-info every 500 ms and cooperatively signal /tmp/mgu-edrive-wanted.json
+        this._ipcSeenAt = Date.now();   // the 10 s grace before the idle back-off starts at start-up
         const ipcTimer = setInterval(() => {
-            try { this._scanIpc(); } catch (e) { this.log.warn('ipc: ' + (e.message || e)); }
+            try { this._scanIpc(true); } catch (e) { this.log.warn('ipc: ' + (e.message || e)); }
         }, 500);
         this.timers.push(ipcTimer);
         try { this._scanIpc(); } catch (e) { /* ignore initial */ }
@@ -3054,7 +3056,7 @@ class SignalHub {
         this._recomputeTpms();
     }
 
-    _scanIpc() {
+    _scanIpc(backoff) {
         const now = Date.now();
         // Cooperatively signal eDrive (/tmp/mgu-edrive-wanted.json) so if eDrive is installed & running,
         // it shares live HV kW & SoC into /dev/shm/cluster-info instead of both apps competing over UDS.
@@ -3066,8 +3068,18 @@ class SignalHub {
             } catch (e) { /* optional tmpfs */ }
         }
 
+        if (backoff) {
+            // No shared directory and nothing shared for 10 s (no producer installed), or switched off / car locked:
+            // the directory listing and the eDrive file read (each an ENOENT throw when absent) every 2 s.
+            const quiet = !this.ipc.active && this._ipcDirMissing && now - (this._ipcSeenAt || 0) >= 10000;
+            if ((quiet || !enabled || this.live.carLocked) && now >= (this._ipcScanAt || 0) && now - (this._ipcScanAt || 0) < IPC_IDLE_SCAN_MS - 50) {
+                return;
+            }
+            this._ipcScanAt = now;
+        }
+
         let names = [];
-        try { names = fs.readdirSync(this.ipcDir); } catch (e) { names = []; }
+        try { names = fs.readdirSync(this.ipcDir); this._ipcDirMissing = false; } catch (e) { names = []; this._ipcDirMissing = Boolean(e && e.code === 'ENOENT'); }
         const found = [];
         let kw, soc, erange, frange, batt, brakeBar;
         for (let i = 0; i < names.length; i++) {
@@ -3102,6 +3114,7 @@ class SignalHub {
             } catch (e) { /* eDrive not running */ }
         }
         this.ipc.active = found.length > 0;
+        if (this.ipc.active) this._ipcSeenAt = now;
         this.ipc.list = found;
         this.ipc.kw = kw;
         this.ipc.soc = soc;

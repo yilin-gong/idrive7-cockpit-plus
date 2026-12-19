@@ -445,19 +445,46 @@ class Canvas {
 
     /** Blit an alpha glyph from the atlas, scaled (bilinear) and tinted. */
     _blit(f, gx, gy, gw, gh, dx, dy, scale, c) {
+        // Same arithmetic as before, without a closure and a _blend call per pixel (the closure alone was most
+        // of the render loop's garbage): the atlas read and the src-over blend are inlined.
         const A = f.alpha, AW = f.atlasW;
         const tw = gw * scale, th = gh * scale;
         const x0 = Math.floor(dx), y0 = Math.floor(dy);
-        for (let py = Math.max(0, y0); py < Math.min(this.h, Math.ceil(dy + th)); py++) {
+        const pyEnd = Math.min(this.h, Math.ceil(dy + th)), pxEnd = Math.min(this.w, Math.ceil(dx + tw));
+        const pxStart = Math.max(0, x0);
+        const d = this.d, W = this.w, cr = c[0], cg = c[1], cb = c[2], ca = c[3] / 255;
+        for (let py = Math.max(0, y0); py < pyEnd; py++) {
             const sy = (py + 0.5 - dy) / scale - 0.5;
-            for (let px = Math.max(0, x0); px < Math.min(this.w, Math.ceil(dx + tw)); px++) {
+            const iy = Math.floor(sy), fy = sy - iy;
+            const ry = Math.round(sy);
+            for (let px = pxStart; px < pxEnd; px++) {
                 const sx = (px + 0.5 - dx) / scale - 0.5;
-                const ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy;
-                const at = (xx, yy) => (xx < 0 || yy < 0 || xx >= gw || yy >= gh) ? 0 : A[(gy + yy) * AW + gx + xx];
-                const v = scale === 1
-                    ? at(Math.round(sx), Math.round(sy))
-                    : at(ix, iy) * (1 - fx) * (1 - fy) + at(ix + 1, iy) * fx * (1 - fy) + at(ix, iy + 1) * (1 - fx) * fy + at(ix + 1, iy + 1) * fx * fy;
-                if (v > 0) this._blend(px, py, c, v / 255);
+                let v;
+                if (scale === 1) {
+                    const xx = Math.round(sx);
+                    v = (xx < 0 || ry < 0 || xx >= gw || ry >= gh) ? 0 : A[(gy + ry) * AW + gx + xx];
+                } else {
+                    const ix = Math.floor(sx), fx = sx - ix;
+                    const a00 = (ix < 0 || iy < 0 || ix >= gw || iy >= gh) ? 0 : A[(gy + iy) * AW + gx + ix];
+                    const a10 = (ix + 1 < 0 || iy < 0 || ix + 1 >= gw || iy >= gh) ? 0 : A[(gy + iy) * AW + gx + ix + 1];
+                    const a01 = (ix < 0 || iy + 1 < 0 || ix >= gw || iy + 1 >= gh) ? 0 : A[(gy + iy + 1) * AW + gx + ix];
+                    const a11 = (ix + 1 < 0 || iy + 1 < 0 || ix + 1 >= gw || iy + 1 >= gh) ? 0 : A[(gy + iy + 1) * AW + gx + ix + 1];
+                    v = a00 * (1 - fx) * (1 - fy) + a10 * fx * (1 - fy) + a01 * (1 - fx) * fy + a11 * fx * fy;
+                }
+                if (v > 0) {
+                    // inlined this._blend(px, py, c, v / 255); px, py are inside the canvas here
+                    const sa = ca * (v / 255);
+                    if (sa <= 0) continue;
+                    const i = (py * W + px) * 4;
+                    const da = d[i + 3] / 255;
+                    const oa = sa + da * (1 - sa);
+                    if (oa <= 0) continue;
+                    const k = da * (1 - sa);
+                    d[i] = (cr * sa + d[i] * k) / oa;
+                    d[i + 1] = (cg * sa + d[i + 1] * k) / oa;
+                    d[i + 2] = (cb * sa + d[i + 2] * k) / oa;
+                    d[i + 3] = oa * 255;
+                }
             }
         }
     }

@@ -562,9 +562,14 @@ function loadCjkVectorTtf(log) {
     try {
         if (!fs.existsSync(packPath)) return null;
         const raw = fs.readFileSync(packPath);
-        if (raw.length < 16 || raw.toString('ascii', 0, 5) !== 'CGOT1') return null;
+        const magic = raw.length >= 16 ? raw.toString('ascii', 0, 5) : '';
+        // CGOTR: the TTF stored as is (a 4 MB read instead of a ~40 ms desktop / ~150 ms head-unit inflate on the
+        // main thread, in the first Chinese frame or the first CJK media title); CGOT1: zlib, as before
+        if (magic !== 'CGOT1' && magic !== 'CGOTR') return null;
         const t0 = Date.now();
-        const ttfBuf = zlib.inflateSync(raw.slice(12));
+        // stored data has no checksum: a truncated or padded file is rejected by its header length instead
+        if (magic === 'CGOTR' && raw.readUInt32BE(8) !== raw.length - 12) return null;
+        const ttfBuf = magic === 'CGOTR' ? raw.slice(12) : zlib.inflateSync(raw.slice(12));
         cjkTtf = parseTtf(ttfBuf);
         if (cjkTtf) {
             cjkSource = 'vector_cjk';

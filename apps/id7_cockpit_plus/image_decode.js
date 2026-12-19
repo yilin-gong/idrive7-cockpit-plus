@@ -149,27 +149,57 @@ function decodePng8(buf) {
     return { w, h, rgba: out };
 }
 
-function decodeJpeg(buf) {
+function decodeJpeg(buf, scale) {
     if (!JpegMod || !isJpeg(buf)) return null;
     try {
         const fn = JpegMod.decode || JpegMod;
-        const out = fn(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true });
+        const out = fn(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true, scale: scale || 1 });
         if (!out || !out.width || !out.height || !out.data) return null;
         const rgba = Buffer.isBuffer(out.data)
             ? out.data
             : Buffer.from(out.data.buffer || out.data, out.data.byteOffset || 0, out.data.length);
         if (rgba.length < out.width * out.height * 4) return null;
-        return { w: out.width, h: out.height, rgba };
+        return { w: out.width, h: out.height, rgba, frameW: out.srcWidth || 0, frameH: out.srcHeight || 0 };
     } catch (e) {
         return null;
     }
 }
 
-function decodeImage(buf) {
+/**
+ * Largest JPEG IDCT scale (4, 2) whose output still has at least minSide pixels on the short side; 1/4 only with
+ * 1.5x to spare, because the reduced IDCT is not an exact area average and a near-1:1 resample of it loses detail
+ * (a 733 px cover at 1/4 gives 184 px: 37.6 dB against an exact-area thumbnail, 48.0 dB at 1/2).
+ * 1/8 (DC only) is not used: 1600 px -> 200 px leaves too little margin for an exact-area 176 px thumbnail.
+ */
+function jpegScaleFor(w, h, minSide) {
+    if (!(minSide > 0)) return 1;
+    const s = Math.min(w, h);
+    if (Math.floor(s / 4) >= Math.ceil(minSide * 1.5)) return 4;
+    if (Math.floor(s / 2) >= minSide) return 2;
+    return 1;
+}
+
+/** opts.minSide: a JPEG may come back downscaled (1/2, 1/4, 1/8) as long as its short side stays >= minSide. */
+function decodeImage(buf, opts) {
     if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_BYTES) return null;
     const dim = imageSize(buf);
     if (!dim || dim.w > MAX_SIDE || dim.h > MAX_SIDE) return null;
-    return dim.kind === 'png' ? decodePng8(buf) : decodeJpeg(buf);
+    if (dim.kind === 'png') return decodePng8(buf);
+    const minSide = opts && opts.minSide;
+    const scale = jpegScaleFor(dim.w, dim.h, minSide);
+    let img = decodeJpeg(buf, scale);
+    if (img && scale > 1) {
+        // the frame size comes from the decoder: imageSize() can read a stray SOF inside a malformed block
+        if (!scaledFrameOk(img.w, img.h, img.frameW, img.frameH, scale, minSide)) return decodeJpeg(buf, 1);
+        img.scaled = scale; img.srcW = img.frameW; img.srcH = img.frameH;
+    }
+    return img;
+}
+
+/** A scaled decode is used only if its size matches the decoded frame and still covers the thumbnail. */
+function scaledFrameOk(w, h, frameW, frameH, scale, minSide) {
+    return frameW > 0 && frameH > 0 && w === Math.ceil(frameW / scale) && h === Math.ceil(frameH / scale) &&
+        Math.min(w, h) >= (minSide || 0);
 }
 
 /**
@@ -226,10 +256,167 @@ function shrinkSquare(rgba, sw, sh, side) {
     return { w: side, h: side, d, accent: [ar, ag, ab] };
 }
 
+/** Accent colour from a finished side x side RGBA thumbnail (same weighting as shrinkSquare). */
+function thumbAccent(d, side) {
+    let sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+    for (let o = 0; o < side * side * 4; o += 4) {
+        const pr = d[o], pg = d[o + 1], pb = d[o + 2];
+        const mx = Math.max(pr, pg, pb), mn = Math.min(pr, pg, pb);
+        const wt = 0.25 + (mx - mn) / 255;
+        sumR += pr * wt; sumG += pg * wt; sumB += pb * wt; sumW += wt;
+    }
+    let ar = sumW > 0 ? Math.round(sumR / sumW) : 56;
+    let ag = sumW > 0 ? Math.round(sumG / sumW) : 165;
+    let ab = sumW > 0 ? Math.round(sumB / sumW) : 245;
+    const lum = Math.max(ar, ag, ab);
+    if (lum < 75) {
+        const boost = 75 / Math.max(12, lum);
+        ar = Math.min(255, Math.round(ar * boost + 18));
+        ag = Math.min(255, Math.round(ag * boost + 28));
+        ab = Math.min(255, Math.round(ab * boost + 42));
+    }
+    return [ar, ag, ab];
+}
+
+/** Per-output [first, last, firstWeight, lastWeight] of an exact-area box [start + i*k, start + (i+1)*k) over n samples. */
+function areaTaps(n, side, start, k) {
+    const t = new Float64Array(side * 4);
+    for (let i = 0; i < side; i++) {
+        const a = start + i * k, b = start + (i + 1) * k;
+        const i0 = Math.max(0, Math.floor(a)), i1 = Math.min(n - 1, Math.ceil(b) - 1);
+        t[i * 4] = i0; t[i * 4 + 1] = i1;
+        t[i * 4 + 2] = Math.min(b, i0 + 1) - a;
+        t[i * 4 + 3] = i1 > i0 ? b - i1 : 0;
+    }
+    return t;
+}
+
+/**
+ * Center-crop to square and exact-area box downsample (fractional edge weights): used for IDCT-scaled JPEGs,
+ * whose source is only 1.1x - 2.3x the thumbnail, where shrinkSquare's whole-pixel boxes would misplace edges.
+ */
+function shrinkSquareArea(rgba, sw, sh, side, scale, srcW, srcH) {
+    // the crop is placed in source pixels (as shrinkSquare does) and mapped onto the scaled grid, whose last
+    // column/row may stand for fewer than scale source pixels when the size is not a multiple of scale
+    const sc = scale > 0 ? scale : 1;
+    const W = srcW > 0 ? srcW : sw * sc, H = srcH > 0 ? srcH : sh * sc;
+    const ss = Math.min(W, H);
+    const k = ss / sc / side;
+    const tx = areaTaps(sw, side, ((W - ss) >> 1) / sc, k);
+    const ty = areaTaps(sh, side, ((H - ss) >> 1) / sc, k);
+    const y0 = ty[0], y1 = ty[(side - 1) * 4 + 1];
+    const rows = y1 - y0 + 1;
+    const mid = new Float32Array(rows * side * 3);
+    for (let y = 0; y < rows; y++) {
+        const rowOff = (y0 + y) * sw * 4;
+        for (let x = 0; x < side; x++) {
+            const i0 = tx[x * 4], i1 = tx[x * 4 + 1], w0 = tx[x * 4 + 2], w1 = tx[x * 4 + 3];
+            let o = rowOff + i0 * 4;
+            let r = rgba[o] * w0, g = rgba[o + 1] * w0, b = rgba[o + 2] * w0;
+            for (let i = i0 + 1; i < i1; i++) { o += 4; r += rgba[o]; g += rgba[o + 1]; b += rgba[o + 2]; }
+            if (i1 > i0) { o = rowOff + i1 * 4; r += rgba[o] * w1; g += rgba[o + 1] * w1; b += rgba[o + 2] * w1; }
+            const m = (y * side + x) * 3;
+            mid[m] = r; mid[m + 1] = g; mid[m + 2] = b;
+        }
+    }
+    const d = Buffer.allocUnsafe(side * side * 4);
+    const inv = 1 / (k * k);
+    for (let y = 0; y < side; y++) {
+        const i0 = ty[y * 4] - y0, i1 = ty[y * 4 + 1] - y0, w0 = ty[y * 4 + 2], w1 = ty[y * 4 + 3];
+        for (let x = 0; x < side; x++) {
+            let m = (i0 * side + x) * 3;
+            let r = mid[m] * w0, g = mid[m + 1] * w0, b = mid[m + 2] * w0;
+            for (let i = i0 + 1; i < i1; i++) { m += side * 3; r += mid[m]; g += mid[m + 1]; b += mid[m + 2]; }
+            if (i1 > i0) { m = (i1 * side + x) * 3; r += mid[m] * w1; g += mid[m + 1] * w1; b += mid[m + 2] * w1; }
+            const o = (y * side + x) * 4;
+            d[o] = Math.min(255, Math.round(r * inv)); d[o + 1] = Math.min(255, Math.round(g * inv)); d[o + 2] = Math.min(255, Math.round(b * inv)); d[o + 3] = 255;
+        }
+    }
+    return { w: side, h: side, d, accent: thumbAccent(d, side) };
+}
+
 function decodeCoverThumb(buf, side) {
-    const img = decodeImage(buf);
-    if (!img) return null;
-    return shrinkSquare(img.rgba, img.w, img.h, side || 176);
+    const target = side || 176;
+    try {
+        const img = decodeImage(buf, { minSide: target });
+        if (!img) return null;
+        return img.scaled ? shrinkSquareArea(img.rgba, img.w, img.h, target, img.scaled, img.srcW, img.srcH) : shrinkSquare(img.rgba, img.w, img.h, target);
+    } catch (e) {
+        return null;   // a cover that cannot be read shows no art; it must never take the app down
+    }
+}
+
+/**
+ * decodeCoverThumb in event-loop slices: a JPEG is decoded by jpeg_decoder's sliced job, budgetMs of work per
+ * setImmediate turn, so a big cover never blocks the loop for the whole decode. cb(thumb | null) runs once,
+ * unless cancel() was called first. PNG (small in practice) and anything the job API cannot take decode in one turn.
+ */
+function decodeCoverThumbAsync(buf, side, cb, opts) {
+    const target = side || 176;
+    const budgetMs = (opts && opts.budgetMs > 0) ? opts.budgetMs : 8;
+    let cancelled = false;
+    let timer = null;
+    const handle = { cancel() { cancelled = true; if (timer) { clearImmediate(timer); timer = null; } } };
+    const finish = (thumb) => { if (!cancelled) cb(thumb); };
+    const dim = (Buffer.isBuffer(buf) && buf.length >= 16 && buf.length <= MAX_BYTES) ? imageSize(buf) : null;
+    const createJob = JpegMod && JpegMod.createJob;
+    if (!dim || dim.w > MAX_SIDE || dim.h > MAX_SIDE || dim.kind !== 'jpeg' || typeof createJob !== 'function') {
+        timer = setImmediate(() => { timer = null; if (!cancelled) finish(decodeCoverThumb(buf, target)); });
+        return handle;
+    }
+    const scale = jpegScaleFor(dim.w, dim.h, target);
+    let job;
+    try {
+        job = createJob(buf, { useTArray: true, formatAsRGBA: true, tolerantDecoding: true, scale });
+    } catch (e) {
+        timer = setImmediate(() => { timer = null; finish(null); });
+        return handle;
+    }
+    const run = () => {
+        timer = null;
+        if (cancelled) return;
+        if (!job.step(budgetMs)) { timer = setImmediate(run); return; }
+        const out = job.image;
+        if (job.error || !out || !out.width || !out.height || !out.data) { finish(null); return; }
+        const rgba = Buffer.from(out.data.buffer, out.data.byteOffset || 0, out.data.length);
+        if (rgba.length < out.width * out.height * 4) { finish(null); return; }
+        if (scale > 1 && !scaledFrameOk(out.width, out.height, out.srcWidth, out.srcHeight, scale, target)) {
+            // header and frame disagree (malformed file): the one-turn path decodes it at full size
+            timer = setImmediate(() => { timer = null; if (!cancelled) finish(decodeCoverThumb(buf, target)); });
+            return;
+        }
+        // shrink in a turn of its own
+        timer = setImmediate(() => {
+            timer = null;
+            if (cancelled) return;
+            let thumb;
+            try {
+                thumb = scale > 1 ? shrinkSquareArea(rgba, out.width, out.height, target, scale, out.srcWidth, out.srcHeight) : shrinkSquare(rgba, out.width, out.height, target);
+            } catch (e) {
+                finish(null);
+                return;
+            }
+            prebuildBackdrop(thumb);
+        });
+    };
+    // the renderer's next paint of this cover would build its backdrop in one go: build it here in slices
+    const prebuildBackdrop = (thumb) => {
+        const h = backdropHint;
+        if (!h || Date.now() - h.at > 15 * 60 * 1000) { finish(thumb); return; }
+        let bj;
+        try { bj = buildStockBackdropJob(thumb, h.cw, h.ch, h.opts); } catch (e) { finish(thumb); return; }
+        const stepBd = () => {
+            timer = null;
+            if (cancelled) return;
+            let done = true;
+            try { done = bj.step(budgetMs); } catch (e) { done = true; }   // the renderer builds it itself then
+            if (!done) { timer = setImmediate(stepBd); return; }
+            finish(thumb);
+        };
+        timer = setImmediate(stepBd);
+    };
+    timer = setImmediate(run);
+    return handle;
 }
 
 function smoothstep(e0, e1, x) {
@@ -352,7 +539,48 @@ function evalWingLeftMask(g, m, wx, wy, innerX) {
  *   - Crisp 3px AA cut along the inner boomerang seam and pointed top-left eyebrow tip.
  *   - Compact local dark shadow only directly behind foreground cover & text for crisp readability.
  */
+// Last geometry the renderer built a backdrop for: decodeCoverThumbAsync pre-builds the next cover's backdrop
+// with it, in slices, so the render after a track change finds it cached instead of building it in one go.
+let backdropHint = null; // { cw, ch, opts, at }
+
 function buildStockBackdrop(cover, cw, ch, opts) {
+    if (!cover || !cover.d || !cover.w || !cover.h) return null;
+    backdropHint = { cw, ch, opts: Object.assign({}, opts || {}), at: Date.now() };
+    const st = backdropSetup(cover, cw, ch, opts);
+    if (st.done) return st.done;
+    backdropFillRows(st, 0, ch);
+    cover._backdrop = st.out;
+    cover._backdropKey = st.cacheKey;
+    return st.out;
+}
+
+/** Sliced buildStockBackdrop for a cover: job.step(budgetMs) returns true once cover._backdrop is set. */
+function buildStockBackdropJob(cover, cw, ch, opts) {
+    const job = { done: false };
+    let st = null;
+    let y = 0;
+    job.step = (budgetMs) => {
+        if (job.done) return true;
+        const t0 = Date.now();
+        if (!st) {
+            st = (cover && cover.d && cover.w && cover.h) ? backdropSetup(cover, cw, ch, opts) : { done: true };
+            if (st.done) { job.done = true; return true; }
+        }
+        while (y < st.ch) {
+            const y1 = Math.min(st.ch, y + 24);
+            backdropFillRows(st, y, y1);
+            y = y1;
+            if (y < st.ch && Date.now() - t0 >= budgetMs) return false;
+        }
+        cover._backdrop = st.out;
+        cover._backdropKey = st.cacheKey;
+        job.done = true;
+        return true;
+    };
+    return job;
+}
+
+function backdropSetup(cover, cw, ch, opts) {
     if (!cover || !cover.d || !cover.w || !cover.h) return null;
     const g = DEFAULT_WING_GEOM;
     const o = opts || {};
@@ -365,7 +593,7 @@ function buildStockBackdrop(cover, cw, ch, opts) {
         : 98;
     const noVignette = Boolean(o.noVignette);
     const cacheKey = [cw, ch, ox, oy, vx, vy, peakArtAlpha, noVignette ? 1 : 0].join(':');
-    if (cover._backdrop && cover._backdropKey === cacheKey) return cover._backdrop;
+    if (cover._backdrop && cover._backdropKey === cacheKey) return { done: cover._backdrop };
 
     const s = cover.w;
     const sh = cover.h;
@@ -373,28 +601,21 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     const blurred = Buffer.allocUnsafe(s * sh * 3);
 
     // 1-pass 3x3 smoothing keeps bold shapes & colors recognizable like BMW's stock wing backdrop
+    // (same sums as before, without the two small arrays per pixel)
     for (let y = 0; y < sh; y++) {
-        const ym = y > 0 ? y - 1 : 0;
-        const yp = y + 1 < sh ? y + 1 : sh - 1;
-        const rows = [ym, y, yp];
+        const r0 = (y > 0 ? y - 1 : 0) * s;
+        const r1 = y * s;
+        const r2 = (y + 1 < sh ? y + 1 : sh - 1) * s;
         for (let x = 0; x < s; x++) {
             const xm = x > 0 ? x - 1 : 0;
             const xp = x + 1 < s ? x + 1 : s - 1;
-            const cols = [xm, x, xp];
-            let r = 0, gr = 0, b = 0;
-            for (let ry = 0; ry < 3; ry++) {
-                const rowOff = rows[ry] * s;
-                for (let cx0 = 0; cx0 < 3; cx0++) {
-                    const so = (rowOff + cols[cx0]) * 4;
-                    r += srcRgba[so];
-                    gr += srcRgba[so + 1];
-                    b += srcRgba[so + 2];
-                }
-            }
-            const dstOff = (y * s + x) * 3;
-            blurred[dstOff] = Math.round(r / 9);
-            blurred[dstOff + 1] = Math.round(gr / 9);
-            blurred[dstOff + 2] = Math.round(b / 9);
+            const a0 = (r0 + xm) * 4, a1 = (r0 + x) * 4, a2 = (r0 + xp) * 4;
+            const b0 = (r1 + xm) * 4, b1 = (r1 + x) * 4, b2 = (r1 + xp) * 4;
+            const c0 = (r2 + xm) * 4, c1 = (r2 + x) * 4, c2 = (r2 + xp) * 4;
+            const dstOff = (r1 + x) * 3;
+            blurred[dstOff] = Math.round((srcRgba[a0] + srcRgba[a1] + srcRgba[a2] + srcRgba[b0] + srcRgba[b1] + srcRgba[b2] + srcRgba[c0] + srcRgba[c1] + srcRgba[c2]) / 9);
+            blurred[dstOff + 1] = Math.round((srcRgba[a0 + 1] + srcRgba[a1 + 1] + srcRgba[a2 + 1] + srcRgba[b0 + 1] + srcRgba[b1 + 1] + srcRgba[b2 + 1] + srcRgba[c0 + 1] + srcRgba[c1 + 1] + srcRgba[c2 + 1]) / 9);
+            blurred[dstOff + 2] = Math.round((srcRgba[a0 + 2] + srcRgba[a1 + 2] + srcRgba[a2 + 2] + srcRgba[b0 + 2] + srcRgba[b1 + 2] + srcRgba[b2 + 2] + srcRgba[c0 + 2] + srcRgba[c1 + 2] + srcRgba[c2 + 2]) / 9);
         }
     }
 
@@ -410,22 +631,52 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     const ryVig = 148;
     const m = buildWingMaskMeta(g);
 
-    for (let y = 0; y < ch; y++) {
+    // Column-only terms, computed once per column instead of once per pixel (identical values)
+    const colTopY = new Float64Array(cw);
+    const colIx0 = new Int32Array(cw);
+    const colIx1 = new Int32Array(cw);
+    const colFx = new Float64Array(cw);
+    for (let x = 0; x < cw; x++) {
+        const wx = ox + x;
+        colTopY[x] = evalWingTopY(g, m, wx);
+        const sx = Math.max(0, Math.min(s - 1, (wx - artX0World) * srcSpanX));
+        const ix0 = Math.floor(sx);
+        colIx0[x] = ix0;
+        colIx1[x] = Math.min(s - 1, ix0 + 1);
+        colFx[x] = sx - ix0;
+    }
+
+    return { g, ox, oy, vx, vy, peakArtAlpha, noVignette, s, sh, blurred, out, artY0World, srcSpanY, rxVig, ryVig, m, colTopY, colIx0, colIx1, colFx, cw, ch, cacheKey };
+}
+
+function backdropFillRows(st, y0, y1) {
+    const { g, ox, oy, vx, vy, peakArtAlpha, noVignette, s, sh, blurred, out, artY0World, srcSpanY, rxVig, ryVig, m, colTopY, colIx0, colIx1, colFx, cw, ch } = st;
+    for (let y = y0; y < y1; y++) {
         const wy = oy + y;
         const rowOut = y * cw;
         const vdy = (y - vy) / ryVig;
 
         const inYBand = wy >= m.minY && wy <= m.botY;
+        const vigRow = !noVignette && vdy * vdy < 1;
+        if (!inYBand && !vigRow) continue;
         const botAa = inYBand ? smoothstep(m.botY, m.botY - 3, wy) : 0;
         const innerX = inYBand ? pwl(g.inner, wy) : 9999;
         const outerX = inYBand ? pwl(g.outer, wy) : -1;
+        const sy = Math.max(0, Math.min(sh - 1, (wy - artY0World) * srcSpanY));
+        const iy0 = Math.floor(sy);
+        const iy1 = Math.min(sh - 1, iy0 + 1);
+        const fy = sy - iy0;
+        const rowA = iy0 * s;
+        const rowB = iy1 * s;
+        // nothing to draw right of the outer edge unless the vignette reaches there
+        const xEnd = vigRow ? cw - 1 : Math.min(cw - 1, Math.floor(outerX - ox) + 1);
 
-        for (let x = 0; x < cw; x++) {
+        for (let x = 0; x <= xEnd; x++) {
             const wx = ox + x;
 
             let artR = 0, artG = 0, artB = 0, artA = 0;
             if (inYBand && wx <= outerX) {
-                const topY = evalWingTopY(g, m, wx);
+                const topY = colTopY[x];
                 if (wy >= topY) {
                     const leftMask = evalWingLeftMask(g, m, wx, wy, innerX);
                     if (leftMask > 0.005) {
@@ -433,19 +684,14 @@ function buildStockBackdrop(cover, cw, ch, opts) {
                         const rightAa = smoothstep(outerX, outerX - 3, wx);
                         const mask = topAa * botAa * rightAa * leftMask;
                         if (mask > 0.005) {
-                            const sx = Math.max(0, Math.min(s - 1, (wx - artX0World) * srcSpanX));
-                            const sy = Math.max(0, Math.min(sh - 1, (wy - artY0World) * srcSpanY));
-                            const ix0 = Math.floor(sx);
-                            const iy0 = Math.floor(sy);
-                            const ix1 = Math.min(s - 1, ix0 + 1);
-                            const iy1 = Math.min(sh - 1, iy0 + 1);
-                            const fx = sx - ix0;
-                            const fy = sy - iy0;
+                            const ix0 = colIx0[x];
+                            const ix1 = colIx1[x];
+                            const fx = colFx[x];
 
-                            const o00 = (iy0 * s + ix0) * 3;
-                            const o10 = (iy0 * s + ix1) * 3;
-                            const o01 = (iy1 * s + ix0) * 3;
-                            const o11 = (iy1 * s + ix1) * 3;
+                            const o00 = (rowA + ix0) * 3;
+                            const o10 = (rowA + ix1) * 3;
+                            const o01 = (rowB + ix0) * 3;
+                            const o11 = (rowB + ix1) * 3;
 
                             const w00 = (1 - fx) * (1 - fy);
                             const w10 = fx * (1 - fy);
@@ -462,9 +708,12 @@ function buildStockBackdrop(cover, cw, ch, opts) {
             }
 
             // Compact local dark shadow behind foreground cover, title, artist, and bar ONLY (never darkens outer wing edges!)
-            const vdx = (x - vx) / rxVig;
-            const vDist = Math.sqrt(vdx * vdx + vdy * vdy);
-            const vigFade = (!noVignette && vDist < 1 && wx >= 1276) ? smoothstep(1.0, 0.25, vDist) : 0;
+            let vigFade = 0;
+            if (vigRow && wx >= 1276) {
+                const vdx = (x - vx) / rxVig;
+                const vDist = Math.sqrt(vdx * vdx + vdy * vdy);
+                if (vDist < 1) vigFade = smoothstep(1.0, 0.25, vDist);
+            }
 
             if (artA <= 0.5 && vigFade <= 0.005) continue;
 
@@ -486,17 +735,17 @@ function buildStockBackdrop(cover, cw, ch, opts) {
         }
     }
 
-    cover._backdrop = out;
-    cover._backdropKey = cacheKey;
-    return out;
 }
 
 module.exports = {
     MAX_BYTES,
     MAX_SIDE,
     imageSize,
+    jpegScaleFor,
     decodeImage,
     shrinkSquare,
+    shrinkSquareArea,
     decodeCoverThumb,
+    decodeCoverThumbAsync,
     buildStockBackdrop,
 };

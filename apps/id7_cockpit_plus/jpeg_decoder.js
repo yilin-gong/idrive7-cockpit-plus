@@ -87,10 +87,29 @@ var JpegImage = (function jpegImage() {
         p = q;
       }
     }
-    return code[0].children;
+    var tree = code[0].children;
+    // Cockpit+: 8-bit lookahead table, (codeLength << 8) | value for every code of <= 8 bits, 0 = walk the tree
+    var lut = new Uint16Array(256);
+    (function walk(node, prefix, depth) {
+      for (var b = 0; b < 2; b++) {
+        var child = node[b];
+        if (child === undefined) continue;
+        var c = (prefix << 1) | b, d = depth + 1;
+        if (typeof child === 'number') {
+          if (d <= 8) {
+            var sh = 8 - d;
+            for (var e = c << sh, end = (c + 1) << sh; e < end; e++) lut[e] = (d << 8) | child;
+          }
+        } else if (d < 8) {
+          walk(child, c, d);
+        }
+      }
+    })(tree, 0, 0);
+    tree.lut = lut;
+    return tree;
   }
 
-  function decodeScan(data, offset,
+  function* decodeScan(data, offset,
                       frame, components, resetInterval,
                       spectralStart, spectralEnd,
                       successivePrev, successive, opts) {
@@ -119,6 +138,25 @@ var JpegImage = (function jpegImage() {
       return bitsData >>> 7;
     }
     function decodeHuffman(tree) {
+      var lut = tree.lut;
+      if (lut !== undefined) {
+        // fast path: peek 8 bits (rest of the current byte + the next, unless the next is a marker)
+        var next = data[offset];
+        if (next !== undefined && (next !== 0xFF || data[offset + 1] === 0)) {
+          var ent = lut[(((bitsData & ((1 << bitsCount) - 1)) << 8) | next) >> bitsCount];
+          if (ent !== 0) {
+            var len = ent >> 8;
+            if (len <= bitsCount) {
+              bitsCount -= len;
+            } else {
+              offset += next === 0xFF ? 2 : 1;
+              bitsData = next;
+              bitsCount = 8 - (len - bitsCount);
+            }
+            return ent & 255;
+          }
+        }
+      }
       var node = tree, bit;
       while ((bit = readBit()) !== null) {
         node = node[bit];
@@ -130,6 +168,10 @@ var JpegImage = (function jpegImage() {
       return null;
     }
     function receive(length) {
+      if (length <= bitsCount) {
+        bitsCount -= length;
+        return (bitsData >> bitsCount) & ((1 << length) - 1);
+      }
       var n = 0;
       while (length > 0) {
         var bit = readBit();
@@ -145,10 +187,11 @@ var JpegImage = (function jpegImage() {
         return n;
       return n + (-1 << length) + 1;
     }
-    function decodeBaseline(component, zz) {
+    function decodeBaseline(component, o) {
+      var zz = component.pool;
       var t = decodeHuffman(component.huffmanTableDC);
       var diff = t === 0 ? 0 : receiveAndExtend(t);
-      zz[0]= (component.pred += diff);
+      zz[o]= (component.pred += diff);
       var k = 1;
       while (k < 64) {
         var rs = decodeHuffman(component.huffmanTableAC);
@@ -161,20 +204,23 @@ var JpegImage = (function jpegImage() {
         }
         k += r;
         var z = dctZigZag[k];
-        zz[z] = receiveAndExtend(s);
+        zz[o + z] = receiveAndExtend(s);
         k++;
       }
     }
-    function decodeDCFirst(component, zz) {
+    function decodeDCFirst(component, o) {
+      var zz = component.pool;
       var t = decodeHuffman(component.huffmanTableDC);
       var diff = t === 0 ? 0 : (receiveAndExtend(t) << successive);
-      zz[0] = (component.pred += diff);
+      zz[o] = (component.pred += diff);
     }
-    function decodeDCSuccessive(component, zz) {
-      zz[0] |= readBit() << successive;
+    function decodeDCSuccessive(component, o) {
+      var zz = component.pool;
+      zz[o] |= readBit() << successive;
     }
     var eobrun = 0;
-    function decodeACFirst(component, zz) {
+    function decodeACFirst(component, o) {
+      var zz = component.pool;
       if (eobrun > 0) {
         eobrun--;
         return;
@@ -193,16 +239,17 @@ var JpegImage = (function jpegImage() {
         }
         k += r;
         var z = dctZigZag[k];
-        zz[z] = receiveAndExtend(s) * (1 << successive);
+        zz[o + z] = receiveAndExtend(s) * (1 << successive);
         k++;
       }
     }
     var successiveACState = 0, successiveACNextValue;
-    function decodeACSuccessive(component, zz) {
+    function decodeACSuccessive(component, o) {
+      var zz = component.pool;
       var k = spectralStart, e = spectralEnd, r = 0;
       while (k <= e) {
         var z = dctZigZag[k];
-        var direction = zz[z] < 0 ? -1 : 1;
+        var direction = zz[o + z] < 0 ? -1 : 1;
         switch (successiveACState) {
         case 0: // initial state
           var rs = decodeHuffman(component.huffmanTableAC);
@@ -224,8 +271,8 @@ var JpegImage = (function jpegImage() {
           continue;
         case 1: // skipping r zero items
         case 2:
-          if (zz[z])
-            zz[z] += (readBit() << successive) * direction;
+          if (zz[o + z])
+            zz[o + z] += (readBit() << successive) * direction;
           else {
             r--;
             if (r === 0)
@@ -233,16 +280,16 @@ var JpegImage = (function jpegImage() {
           }
           break;
         case 3: // set value for a zero item
-          if (zz[z])
-            zz[z] += (readBit() << successive) * direction;
+          if (zz[o + z])
+            zz[o + z] += (readBit() << successive) * direction;
           else {
-            zz[z] = successiveACNextValue << successive;
+            zz[o + z] = successiveACNextValue << successive;
             successiveACState = 0;
           }
           break;
         case 4: // eob
-          if (zz[z])
-            zz[z] += (readBit() << successive) * direction;
+          if (zz[o + z])
+            zz[o + z] += (readBit() << successive) * direction;
           break;
         }
         k++;
@@ -259,17 +306,17 @@ var JpegImage = (function jpegImage() {
       var blockRow = mcuRow * component.v + row;
       var blockCol = mcuCol * component.h + col;
       // If the block is missing and we're in tolerant mode, just skip it.
-      if (component.blocks[blockRow] === undefined && opts.tolerantDecoding)
+      if (blockRow >= component.blocksPerColumnForMcu && opts.tolerantDecoding)
         return;
-      decode(component, component.blocks[blockRow][blockCol]);
+      decode(component, (blockRow * component.blocksPerLineForMcu + blockCol) << 6);
     }
     function decodeBlock(component, decode, mcu) {
       var blockRow = (mcu / component.blocksPerLine) | 0;
       var blockCol = mcu % component.blocksPerLine;
       // If the block is missing and we're in tolerant mode, just skip it.
-      if (component.blocks[blockRow] === undefined && opts.tolerantDecoding)
+      if (blockRow >= component.blocksPerColumnForMcu && opts.tolerantDecoding)
         return;
-      decode(component, component.blocks[blockRow][blockCol]);
+      decode(component, (blockRow * component.blocksPerLineForMcu + blockCol) << 6);
     }
 
     var componentsLength = components.length;
@@ -286,6 +333,8 @@ var JpegImage = (function jpegImage() {
 
     var mcu = 0, marker;
     var mcuExpected;
+    // Cockpit+: opts.sliceMcus > 0 makes the scan yield every sliceMcus MCUs (decode.createJob runs it across ticks)
+    var sliceMcus = opts.sliceMcus > 0 ? opts.sliceMcus : 0, sinceYield = 0;
     if (componentsLength == 1) {
       mcuExpected = components[0].blocksPerLine * components[0].blocksPerColumn;
     } else {
@@ -305,6 +354,7 @@ var JpegImage = (function jpegImage() {
         for (n = 0; n < resetInterval; n++) {
           decodeBlock(component, decodeFn, mcu);
           mcu++;
+          if (sliceMcus && ++sinceYield >= sliceMcus) { sinceYield = 0; yield 0; }
         }
       } else {
         for (n = 0; n < resetInterval; n++) {
@@ -322,6 +372,7 @@ var JpegImage = (function jpegImage() {
 
           // If we've reached our expected MCU's, stop decoding
           if (mcu === mcuExpected) break;
+          if (sliceMcus && ++sinceYield >= sliceMcus) { sinceYield = 0; yield 0; }
         }
       }
 
@@ -354,11 +405,15 @@ var JpegImage = (function jpegImage() {
     return offset - startOffset;
   }
 
-  function buildComponentData(frame, component) {
+  function buildComponentData(frame, component, scale) {
     var lines = [];
     var blocksPerLine = component.blocksPerLine;
     var blocksPerColumn = component.blocksPerColumn;
     var samplesPerLine = blocksPerLine << 3;
+    if (scale === 2 || scale === 4) {
+      requestMemoryAllocation(samplesPerLine / scale * blocksPerColumn * 8 / scale);
+      return buildScaledComponentData(component, scale, lines, 0, blocksPerColumn);
+    }
     // Only 1 used per invocation of this function and garbage collected after invocation, so no need to account for its memory footprint.
     var R = new Int32Array(64), r = new Uint8Array(64);
 
@@ -367,7 +422,7 @@ var JpegImage = (function jpegImage() {
     //   "Practical Fast 1-D DCT Algorithms with 11 Multiplications",
     //   IEEE Intl. Conf. on Acoustics, Speech & Signal Processing, 1989,
     //   988-991.
-    function quantizeAndInverse(zz, dataOut, dataIn) {
+    function quantizeAndInverse(zz, zo, dataOut, dataIn) {
       var qt = component.quantizationTable;
       var v0, v1, v2, v3, v4, v5, v6, v7, t;
       var p = dataIn;
@@ -375,7 +430,7 @@ var JpegImage = (function jpegImage() {
 
       // dequant
       for (i = 0; i < 64; i++)
-        p[i] = zz[i] * qt[i];
+        p[i] = zz[zo + i] * qt[i];
 
       // inverse DCT on rows
       for (i = 0; i < 8; ++i) {
@@ -530,7 +585,7 @@ var JpegImage = (function jpegImage() {
       for (i = 0; i < 8; i++)
         lines.push(new Uint8Array(samplesPerLine));
       for (var blockCol = 0; blockCol < blocksPerLine; blockCol++) {
-        quantizeAndInverse(component.blocks[blockRow][blockCol], r, R);
+        quantizeAndInverse(component.pool, (blockRow * component.blocksPerLineForMcu + blockCol) << 6, r, R);
 
         var offset = 0, sample = blockCol << 3;
         for (j = 0; j < 8; j++) {
@@ -541,6 +596,141 @@ var JpegImage = (function jpegImage() {
       }
     }
     return lines;
+  }
+
+  // Scaled output (Cockpit+): each output sample is the mean of a scale x scale patch of the full-size block.
+  // scale 8 uses the DC term alone (the block mean, exactly what the full IDCT produces for an all-zero-AC block);
+  // scale 2 / 4 run the full IDCT and box-average it, so the result equals averaging the full-size decode.
+  // Scaled output (Cockpit+): each output sample is the mean of a scale x scale patch of the full-size block
+  // (scale 4: exact quadrant means from the coefficients; scale 2: full IDCT, then 2x2 box average).
+  // Fills block rows r0..r1-1 into lines, so a sliced decode can spread the work over several turns.
+  function buildScaledComponentData(component, scale, lines, r0, r1) {
+    var blocksPerLine = component.blocksPerLine;
+    var n = 8 / scale;
+    var samplesPerLine = blocksPerLine * n;
+    var qt = component.quantizationTable;
+    var blockRow, blockCol, i, j, line;
+    if (scale === 4) {
+      // Exact means of the four 4x4 quadrants straight from the coefficients: over half a block every even
+      // basis function but DC sums to zero, so only u, v in {0, 1, 3, 5, 7} contribute (as libjpeg's 2x2 IDCT).
+    var Q4K0 = 0.35355339059327373, Q4K1 = 0.3203644309676883, Q4K3 = -0.11249702789205195, Q4K5 = 0.0751681108668807, Q4K7 = -0.06372444738801988;
+      var F = new Float64Array(64), a = new Float64Array(8), b = new Float64Array(8);
+      for (blockRow = r0; blockRow < r1; blockRow++) {
+        var l0 = new Uint8Array(samplesPerLine), l1 = new Uint8Array(samplesPerLine);
+        lines.push(l0); lines.push(l1);
+        var zz = component.pool, rowOff = blockRow * component.blocksPerLineForMcu;
+        for (blockCol = 0; blockCol < blocksPerLine; blockCol++) {
+          var zo = (rowOff + blockCol) << 6;
+          for (var v = 0; v < 8; v++) {
+            if (v !== 0 && (v & 1) === 0) continue;
+            var o8 = v << 3;
+            var ev = Q4K0 * zz[zo + o8] * qt[o8];
+            var od = Q4K1 * zz[zo + o8 + 1] * qt[o8 + 1] + Q4K3 * zz[zo + o8 + 3] * qt[o8 + 3] +
+                     Q4K5 * zz[zo + o8 + 5] * qt[o8 + 5] + Q4K7 * zz[zo + o8 + 7] * qt[o8 + 7];
+            a[v] = ev + od; b[v] = ev - od;
+          }
+          var aOd = Q4K1 * a[1] + Q4K3 * a[3] + Q4K5 * a[5] + Q4K7 * a[7];
+          var bOd = Q4K1 * b[1] + Q4K3 * b[3] + Q4K5 * b[5] + Q4K7 * b[7];
+          var aEv = Q4K0 * a[0], bEv = Q4K0 * b[0];
+          var x0 = blockCol << 1;
+          var q = Math.round(128 + aEv + aOd); l0[x0] = q < 0 ? 0 : q > 255 ? 255 : q;
+          q = Math.round(128 + bEv + bOd); l0[x0 + 1] = q < 0 ? 0 : q > 255 ? 255 : q;
+          q = Math.round(128 + aEv - aOd); l1[x0] = q < 0 ? 0 : q > 255 ? 255 : q;
+          q = Math.round(128 + bEv - bOd); l1[x0 + 1] = q < 0 ? 0 : q > 255 ? 255 : q;
+        }
+      }
+      return lines;
+    }
+    var R = new Int32Array(64), r = new Uint8Array(64);
+    var shift = scale === 2 ? 2 : 4, half = 1 << (shift - 1);
+    for (blockRow = r0; blockRow < r1; blockRow++) {
+      var outRows = [];
+      for (i = 0; i < n; i++) { line = new Uint8Array(samplesPerLine); outRows.push(line); lines.push(line); }
+      for (blockCol = 0; blockCol < blocksPerLine; blockCol++) {
+        idctBlock(component.pool, (blockRow * component.blocksPerLineForMcu + blockCol) << 6, r, R, qt);
+        var base = blockCol * n;
+        for (var oy = 0; oy < n; oy++) {
+          var orow = outRows[oy];
+          for (var ox = 0; ox < n; ox++) {
+            var sum = 0;
+            for (j = 0; j < scale; j++) {
+              var o = ((oy * scale + j) << 3) + ox * scale;
+              for (i = 0; i < scale; i++) sum += r[o + i];
+            }
+            orow[base + ox] = (sum + half) >> shift;
+          }
+        }
+      }
+    }
+    return lines;
+  }
+
+  function idctBlock(zz, zo, dataOut, p, qt) {
+    var v0, v1, v2, v3, v4, v5, v6, v7, t, i;
+    for (i = 0; i < 64; i++)
+      p[i] = zz[zo + i] * qt[i];
+    for (i = 0; i < 8; ++i) {
+      var row = 8 * i;
+      if (p[1 + row] == 0 && p[2 + row] == 0 && p[3 + row] == 0 &&
+          p[4 + row] == 0 && p[5 + row] == 0 && p[6 + row] == 0 &&
+          p[7 + row] == 0) {
+        t = (dctSqrt2 * p[0 + row] + 512) >> 10;
+        p[0 + row] = t; p[1 + row] = t; p[2 + row] = t; p[3 + row] = t;
+        p[4 + row] = t; p[5 + row] = t; p[6 + row] = t; p[7 + row] = t;
+        continue;
+      }
+      v0 = (dctSqrt2 * p[0 + row] + 128) >> 8;
+      v1 = (dctSqrt2 * p[4 + row] + 128) >> 8;
+      v2 = p[2 + row];
+      v3 = p[6 + row];
+      v4 = (dctSqrt1d2 * (p[1 + row] - p[7 + row]) + 128) >> 8;
+      v7 = (dctSqrt1d2 * (p[1 + row] + p[7 + row]) + 128) >> 8;
+      v5 = p[3 + row] << 4;
+      v6 = p[5 + row] << 4;
+      t = (v0 - v1+ 1) >> 1; v0 = (v0 + v1 + 1) >> 1; v1 = t;
+      t = (v2 * dctSin6 + v3 * dctCos6 + 128) >> 8; v2 = (v2 * dctCos6 - v3 * dctSin6 + 128) >> 8; v3 = t;
+      t = (v4 - v6 + 1) >> 1; v4 = (v4 + v6 + 1) >> 1; v6 = t;
+      t = (v7 + v5 + 1) >> 1; v5 = (v7 - v5 + 1) >> 1; v7 = t;
+      t = (v0 - v3 + 1) >> 1; v0 = (v0 + v3 + 1) >> 1; v3 = t;
+      t = (v1 - v2 + 1) >> 1; v1 = (v1 + v2 + 1) >> 1; v2 = t;
+      t = (v4 * dctSin3 + v7 * dctCos3 + 2048) >> 12; v4 = (v4 * dctCos3 - v7 * dctSin3 + 2048) >> 12; v7 = t;
+      t = (v5 * dctSin1 + v6 * dctCos1 + 2048) >> 12; v5 = (v5 * dctCos1 - v6 * dctSin1 + 2048) >> 12; v6 = t;
+      p[0 + row] = v0 + v7; p[7 + row] = v0 - v7; p[1 + row] = v1 + v6; p[6 + row] = v1 - v6;
+      p[2 + row] = v2 + v5; p[5 + row] = v2 - v5; p[3 + row] = v3 + v4; p[4 + row] = v3 - v4;
+    }
+    for (i = 0; i < 8; ++i) {
+      var col = i;
+      if (p[1*8 + col] == 0 && p[2*8 + col] == 0 && p[3*8 + col] == 0 &&
+          p[4*8 + col] == 0 && p[5*8 + col] == 0 && p[6*8 + col] == 0 &&
+          p[7*8 + col] == 0) {
+        t = (dctSqrt2 * p[i+0] + 8192) >> 14;
+        p[0*8 + col] = t; p[1*8 + col] = t; p[2*8 + col] = t; p[3*8 + col] = t;
+        p[4*8 + col] = t; p[5*8 + col] = t; p[6*8 + col] = t; p[7*8 + col] = t;
+        continue;
+      }
+      v0 = (dctSqrt2 * p[0*8 + col] + 2048) >> 12;
+      v1 = (dctSqrt2 * p[4*8 + col] + 2048) >> 12;
+      v2 = p[2*8 + col];
+      v3 = p[6*8 + col];
+      v4 = (dctSqrt1d2 * (p[1*8 + col] - p[7*8 + col]) + 2048) >> 12;
+      v7 = (dctSqrt1d2 * (p[1*8 + col] + p[7*8 + col]) + 2048) >> 12;
+      v5 = p[3*8 + col];
+      v6 = p[5*8 + col];
+      t = (v0 - v1 + 1) >> 1; v0 = (v0 + v1 + 1) >> 1; v1 = t;
+      t = (v2 * dctSin6 + v3 * dctCos6 + 2048) >> 12; v2 = (v2 * dctCos6 - v3 * dctSin6 + 2048) >> 12; v3 = t;
+      t = (v4 - v6 + 1) >> 1; v4 = (v4 + v6 + 1) >> 1; v6 = t;
+      t = (v7 + v5 + 1) >> 1; v5 = (v7 - v5 + 1) >> 1; v7 = t;
+      t = (v0 - v3 + 1) >> 1; v0 = (v0 + v3 + 1) >> 1; v3 = t;
+      t = (v1 - v2 + 1) >> 1; v1 = (v1 + v2 + 1) >> 1; v2 = t;
+      t = (v4 * dctSin3 + v7 * dctCos3 + 2048) >> 12; v4 = (v4 * dctCos3 - v7 * dctSin3 + 2048) >> 12; v7 = t;
+      t = (v5 * dctSin1 + v6 * dctCos1 + 2048) >> 12; v5 = (v5 * dctCos1 - v6 * dctSin1 + 2048) >> 12; v6 = t;
+      p[0*8 + col] = v0 + v7; p[7*8 + col] = v0 - v7; p[1*8 + col] = v1 + v6; p[6*8 + col] = v1 - v6;
+      p[2*8 + col] = v2 + v5; p[5*8 + col] = v2 - v5; p[3*8 + col] = v3 + v4; p[4*8 + col] = v3 - v4;
+    }
+    for (i = 0; i < 64; ++i) {
+      var sample = 128 + ((p[i] + 8) >> 4);
+      dataOut[i] = sample < 0 ? 0 : sample > 0xFF ? 0xFF : sample;
+    }
   }
 
   function clampTo8bit(a) {
@@ -561,7 +751,7 @@ var JpegImage = (function jpegImage() {
       }).bind(this);
       xhr.send(null);
     },
-    parse: function parse(data) {
+    parse: function* parse(data) {
       var maxResolutionInPixels = this.opts.maxResolutionInMP * 1000 * 1000;
       var offset = 0, length = data.length;
       function readUint16() {
@@ -597,20 +787,17 @@ var JpegImage = (function jpegImage() {
             var blocksPerLineForMcu = mcusPerLine * component.h;
             var blocksPerColumnForMcu = mcusPerColumn * component.v;
             var blocksToAllocate = blocksPerColumnForMcu * blocksPerLineForMcu;
-            var blocks = [];
 
-            // Each block is a Int32Array of length 64 (4 x 64 = 256 bytes)
+            // Each block is 64 Int32 (4 x 64 = 256 bytes)
             requestMemoryAllocation(blocksToAllocate * 256);
 
-            for (var i = 0; i < blocksPerColumnForMcu; i++) {
-              var row = [];
-              for (var j = 0; j < blocksPerLineForMcu; j++)
-                row.push(new Int32Array(64));
-              blocks.push(row);
-            }
+            // Cockpit+: one coefficient buffer per component, block (row, col) at ((row * blocksPerLineForMcu + col) << 6),
+            // instead of one Int32Array (and ArrayBuffer) per 8x8 block: 46k objects for a 1400 px 4:2:0 cover.
+            component.pool = new Int32Array(blocksToAllocate * 64);
+            component.blocksPerLineForMcu = blocksPerLineForMcu;
+            component.blocksPerColumnForMcu = blocksPerColumnForMcu;
             component.blocksPerLine = blocksPerLine;
             component.blocksPerColumn = blocksPerColumn;
-            component.blocks = blocks;
           }
         }
         frame.maxH = maxH;
@@ -809,7 +996,7 @@ var JpegImage = (function jpegImage() {
             var spectralStart = data[offset++];
             var spectralEnd = data[offset++];
             var successiveApproximation = data[offset++];
-            var processed = decodeScan(data, offset,
+            var processed = yield* decodeScan(data, offset,
               frame, components, resetInterval,
               spectralStart, spectralEnd,
               successiveApproximation >> 4, successiveApproximation & 15, this.opts);
@@ -858,17 +1045,42 @@ var JpegImage = (function jpegImage() {
         }
       }
 
-      this.width = frame.samplesPerLine;
-      this.height = frame.scanLines;
+      var scale = this.opts.scale === 2 || this.opts.scale === 4 ? this.opts.scale : 1;
+      this.width = Math.ceil(frame.samplesPerLine / scale);
+      this.height = Math.ceil(frame.scanLines / scale);
+      this.srcWidth = frame.samplesPerLine;   // the frame the scaled output stands for (Cockpit+)
+      this.srcHeight = frame.scanLines;
       this.jfif = jfif;
       this.adobe = adobe;
       this.components = [];
+      // Scaled decode: give every component the same output grid when its sampling allows a square
+      // integer IDCT scale (4:4:4 and 4:2:0 do), so subsampled chroma keeps the output resolution.
+      var perComp = scale > 1;
+      for (var i = 0; perComp && i < frame.componentsOrder.length; i++) {
+        var cpi = frame.components[frame.componentsOrder[i]];
+        var sx = scale * cpi.h / frame.maxH, sy = scale * cpi.v / frame.maxV;
+        if (sx !== sy || (sx !== 1 && sx !== 2 && sx !== 4)) perComp = false;
+      }
       for (var i = 0; i < frame.componentsOrder.length; i++) {
         var component = frame.components[frame.componentsOrder[i]];
+        var cs = perComp ? scale * component.h / frame.maxH : scale;
+        var lines;
+        if (this.opts.sliceMcus > 0 && (cs === 2 || cs === 4)) {
+          // sliced: 8 block rows per turn
+          lines = [];
+          requestMemoryAllocation(component.blocksPerLine * 8 / cs * component.blocksPerColumn * 8 / cs);
+          for (var br = 0; br < component.blocksPerColumn; br += 8) {
+            yield 0;
+            buildScaledComponentData(component, cs, lines, br, Math.min(component.blocksPerColumn, br + 8));
+          }
+        } else {
+          if (this.opts.sliceMcus > 0) yield 0;
+          lines = buildComponentData(frame, component, cs);
+        }
         this.components.push({
-          lines: buildComponentData(frame, component),
-          scaleX: component.h / frame.maxH,
-          scaleY: component.v / frame.maxV
+          lines: lines,
+          scaleX: perComp ? 1 : component.h / frame.maxH,
+          scaleY: perComp ? 1 : component.v / frame.maxV
         });
       }
     },
@@ -1113,8 +1325,52 @@ function decode(jpegData, userOpts = {}) {
   // If this constructor ever supports async decoding this will need to be done differently.
   // Until then, treating as singleton limit is fine.
   JpegImage.resetMaxMemoryUsage(opts.maxMemoryUsageInMB * 1024 * 1024);
-  decoder.parse(arr);
+  var it = decoder.parse(arr);
+  while (!it.next().done) { /* run to completion */ }
+  return finishImage(decoder, opts);
+}
 
+/**
+ * Cockpit+: the same decode in slices. job.step(budgetMs) works until the budget is spent and returns true once
+ * the image is ready in job.image (or job.error is set). Only one job may be in flight (shared memory accounting).
+ */
+decode.createJob = function createJob(jpegData, userOpts) {
+  var opts = Object.assign({
+    colorTransform: undefined,
+    useTArray: false,
+    formatAsRGBA: true,
+    tolerantDecoding: true,
+    maxResolutionInMP: 100,
+    maxMemoryUsageInMB: 512,
+    sliceMcus: 16,
+  }, userOpts || {});
+  var decoder = new JpegImage();
+  decoder.opts = opts;
+  JpegImage.resetMaxMemoryUsage(opts.maxMemoryUsageInMB * 1024 * 1024);
+  var it = decoder.parse(new Uint8Array(jpegData));
+  var job = { image: null, error: null, done: false };
+  job.step = function step(budgetMs) {
+    if (job.done) return true;
+    var t0 = Date.now();
+    try {
+      for (;;) {
+        if (it.next().done) {
+          job.image = finishImage(decoder, opts);
+          job.done = true;
+          return true;
+        }
+        if (Date.now() - t0 >= budgetMs) return false;
+      }
+    } catch (e) {
+      job.error = e;
+      job.done = true;
+      return true;
+    }
+  };
+  return job;
+};
+
+function finishImage(decoder, opts) {
   var channels = (opts.formatAsRGBA) ? 4 : 3;
   var bytesNeeded = decoder.width * decoder.height * channels;
   try {
@@ -1122,6 +1378,8 @@ function decode(jpegData, userOpts = {}) {
     var image = {
       width: decoder.width,
       height: decoder.height,
+      srcWidth: decoder.srcWidth,
+      srcHeight: decoder.srcHeight,
       exifBuffer: decoder.exifBuffer,
       data: opts.useTArray ?
         new Uint8Array(bytesNeeded) :
