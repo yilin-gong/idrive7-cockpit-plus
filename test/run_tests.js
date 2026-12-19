@@ -5788,6 +5788,84 @@ function inBox(x, y, box) {
         }
     });
 
+    await test('audio: lyric lines are fitted, not scrolled (no 15 Hz repaint for a whole lyric song)', () => {
+        const { MediaTracker, computeTitleMarquee } = require(path.join(APP_DIR, 'media_tracker'));
+        const mt = new MediaTracker();
+        const lines = ['第一句很长很长的歌词在这里出现然后继续唱下去', '第二句歌词也同样很长很长很长很长很长', '第三句歌词依然很长很长很长很长很长很长'];
+        let t = 100000;
+        const snaps = lines.map((line) => {
+            mt.feedHmiMetadata({ firstLineText: line, firstLineType: 'TRACK', secondLineText: '周杰伦', secondLineType: 'ARTIST', trackId: 55 }, t);
+            const sn = mt.snapshot(t, false);
+            t += 4000;
+            return sn;
+        });
+        assert.strictEqual(snaps[0].lyric, false, 'one title is not a lyric yet');
+        assert.strictEqual(snaps[1].lyric, false, 'one change could be a correction');
+        assert.strictEqual(snaps[2].lyric, true, 'the title changing twice in one song is a lyric');
+        mt.feedHmiMetadata({ firstLineText: 'Next Song', firstLineType: 'TRACK', secondLineText: 'Other Artist', secondLineType: 'ARTIST', trackId: 56 }, t);
+        assert.strictEqual(mt.snapshot(t, false).lyric, false, 'a new song starts without the lyric flag');
+        mt.stop();
+
+        const cv = new Canvas(536, 520);
+        const long = 'An Extremely Long Song Title That Cannot Fit Inside The Right Widget Card At Any Size';
+        const fit = computeTitleMarquee(cv, long, 392, [38, 35, 32, 30, 28, 26], 26, 1800, { noScroll: true });
+        assert.strictEqual(fit.scrolling, false);
+        assert(/\.\.\.$/.test(fit.text) && fit.textW <= 392 && fit.size === 26, 'ends in ... and fits: ' + fit.text + ' ' + fit.textW);
+        const cjk = computeTitleMarquee(cv, lines[0] + lines[1], 392, [38, 35, 32, 30, 28, 26], 26, 1800, { noScroll: true });
+        assert(cjk.textW <= 392 && cjk.text.length > 4, 'CJK line cut on a character');
+        assert.strictEqual(computeTitleMarquee(cv, long, 392, [38, 35, 32], 32, 1800).scrolling, true, 'a long normal title still scrolls');
+
+        const { mediaTitleInfo } = require(path.join(APP_DIR, 'overlay_renderer'));
+        const r = new OverlayRenderer({ allowPanel: true });
+        const cfg = { enabled: true, mapHostMode: 'fullview_dials', rightWidget: true, widgetMedia: true, widgetTrip: false, widgetTpms: false, rightWidgetScrim: 'off' };
+        const media = { active: true, everActive: true, playing: true, title: long, artist: 'A', cover: null, coverRev: 0, trackSinceMs: 1000, titleSinceMs: 1000, bcStep: 0 };
+        const model = { units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false, isCold: false, alert: null },
+            efficiency: { fuelLPer100km: 7.5 }, telemetry: { speedKmh: 50, rpm: 1600, stage: 'D', program: 'D', gear: 4, media } };
+        r.render(model, cfg, 2800);
+        assert.strictEqual(r.mediaMarqueeActive, true, 'a long title scrolls');
+        media.lyric = true;
+        r.render(model, cfg, 3000);
+        assert.strictEqual(r.mediaMarqueeActive, false, 'a lyric line does not start the 66 ms marquee timer');
+        assert(mediaTitleInfo(r.layers.right_widget.cv, media, false, 1800).text.endsWith('...'));
+        r.close();
+    });
+
+    await test('audio: overlay yields CPU on the head unit, CarPlay Wi-Fi band read for DIAG and the log', () => {
+        const cl = require(path.join(APP_DIR, 'carplay_link'));
+        const logs = [];
+        const log = { info: (m) => logs.push(m) };
+        const calls = [];
+        const fake = new EventEmitter();
+        fake.unref = () => {};
+        cl.lowerOwnPriority(log, (cmd, args) => { calls.push([cmd].concat(args)); return fake; });
+        assert.deepStrictEqual(calls[0], ['renice', '-n', '5', '-p', String(process.pid)]);
+        fake.emit('exit', 0);
+        assert(logs.some((m) => /nice \+5/.test(m)));
+        const missing = new EventEmitter();
+        cl.lowerOwnPriority(log, () => missing);
+        missing.emit('error', Object.assign(new Error('spawn renice ENOENT'), { code: 'ENOENT' }));
+        assert(logs.some((m) => /renice unavailable \(ENOENT\)/.test(m)), 'a missing renice is only logged');
+        assert.strictEqual(cl.lowerOwnPriority(log, () => { throw new Error('EPERM'); }), null, 'a throwing spawn is caught');
+
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-wifi-'));
+        try {
+            const f = path.join(tmpD, 'wifi-band.json');
+            fs.writeFileSync(f, JSON.stringify({ at: 'x', carplay: true, band: '5', iface: 'p2p-wlan0-1', freq: 5180, rate: 400 }));
+            const w5 = cl.readCarplayWifi(f);
+            assert.deepStrictEqual(w5, { band: '5', freq: 5180, iface: 'p2p-wlan0-1', carplay: true });
+            assert.strictEqual(cl.formatWifiLine(w5), 'CarPlay Wi-Fi 5 GHz (5180 MHz)');
+            fs.writeFileSync(f, JSON.stringify({ carplay: true, band: '2.4', freq: 2437 }));
+            assert(/2\.4 GHz \(2437 MHz\) - audio may cut out/.test(cl.formatWifiLine(cl.readCarplayWifi(f))));
+            fs.writeFileSync(f, JSON.stringify({ carplay: false, band: null }));
+            assert.strictEqual(cl.formatWifiLine(cl.readCarplayWifi(f)), 'CarPlay Wi-Fi: no session');
+            fs.writeFileSync(f, '{broken');
+            assert.strictEqual(cl.readCarplayWifi(f), null);
+            assert.strictEqual(cl.formatWifiLine(cl.readCarplayWifi(path.join(tmpD, 'absent.json'))), 'CarPlay Wi-Fi: n/a');
+        } finally {
+            fs.rmSync(tmpD, { recursive: true, force: true });
+        }
+    });
+
     console.log('\nAll ' + passed + ' tests passed.');
     process.exit(0);
 })().catch((err) => {

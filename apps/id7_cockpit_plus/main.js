@@ -19,6 +19,7 @@ const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
+const { lowerOwnPriority, readCarplayWifi, formatWifiLine } = require('./carplay_link');
 const { formatTemp, formatSpeed } = require('./units');
 
 function asciiOnly(str) {
@@ -323,6 +324,7 @@ function createBackgroundRuntime(bg) {
         },
         cleanup() {
             clearInterval(timer);
+            if (wifiTimer) clearInterval(wifiTimer);
             if (speedFastTimer) {
                 clearTimeout(speedFastTimer);
                 speedFastTimer = null;
@@ -421,6 +423,7 @@ function createBackgroundRuntime(bg) {
     // From here on the runtime owns timers, SOME/IP watches and a socket: if building it fails, tear that down
     // so a retry (start() after a failed background()) does not leave a second renderer and hub running.
     let timer = null;
+    let wifiTimer = null;
     try {
         hub.onCallStateChange = () => {
             try { state.tick(Date.now(), false); } catch (e) { log.warn('call tick: ' + (e.message || e)); }
@@ -474,8 +477,25 @@ function createBackgroundRuntime(bg) {
         renderer.onReady = () => state.tick(Date.now(), false);
         state.perf = createPerfMonitor(log, () => renderer.bytesSent);
 
+        const onHeadUnit = Boolean(bg.signals && typeof bg.signals.hasNative === 'function' && bg.signals.hasNative());
+        if (onHeadUnit) lowerOwnPriority(log);
+        // the CarPlay Wi-Fi band for DIAG, and a log line whenever it changes (to set against audio gaps)
+        const pollWifi = () => {
+            const w = readCarplayWifi();
+            const key = w ? (w.carplay ? (w.band || '?') + '@' + (w.freq || '') : 'none') : 'n/a';
+            if (key !== state.wifiKey) {
+                if (state.wifiKey !== undefined || (w && w.carplay)) log.info(formatWifiLine(w) + (w && w.iface ? ' [' + w.iface + ']' : ''));
+                state.wifiKey = key;
+            }
+            state.wifi = w;
+        };
+        pollWifi();
+        wifiTimer = setInterval(pollWifi, 15000);
+        if (wifiTimer && typeof wifiTimer.unref === 'function') wifiTimer.unref();
+
     } catch (e) {
         if (timer) clearInterval(timer);
+        if (wifiTimer) clearInterval(wifiTimer);
         try { if (state.perf) state.perf.stop(); } catch (e2) { /* ignore */ }
         try { hub.stop(); } catch (e2) { /* ignore */ }
         try { renderer.close(); } catch (e2) { /* ignore */ }
@@ -756,7 +776,7 @@ mgu.run({
             setTwoRow(
                 'DIAG_SYSTEM',
                 formatLanguageLine(getLanguageInfo(), settings.get('uiLanguage')),
-                formatPerfLine(runtime.perf && runtime.perf.stats)
+                formatPerfLine(runtime.perf && runtime.perf.stats) + ' | ' + formatWifiLine(runtime.wifi)
             );
             setTwoRow(
                 'DIAG_RENDER',

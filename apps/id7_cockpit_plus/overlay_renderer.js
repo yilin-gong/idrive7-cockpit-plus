@@ -1278,6 +1278,20 @@ function mediaProgressKey(media) {
 }
 
 /**
+ * The media page's title: scrolled when too long, except lyric lines (the title changing within one song), which
+ * get smaller type down to 26 px (24 with the album line) and then '...'.
+ */
+function mediaTitleInfo(cv, media, hasAlbumLine, elapsedMs) {
+    if (!(media && media.active && media.title)) return null;
+    const maxW = hasAlbumLine ? 390 : 392;
+    if (media.lyric) {
+        return computeTitleMarquee(cv, media.title, maxW, hasAlbumLine ? [33, 30, 28, 26, 24] : [38, 35, 32, 30, 28, 26],
+            hasAlbumLine ? 24 : 26, elapsedMs, { noScroll: true });
+    }
+    return computeTitleMarquee(cv, media.title, maxW, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, elapsedMs);
+}
+
+/**
  * The media page's render key (rwKey) and the same key without the title's scroll offset (mqBase, for the
  * title-strip repaint). Built in one place so the two cannot drift; every input the page draws is in both.
  */
@@ -1287,7 +1301,7 @@ function mediaPageKeys(media, rwRect, showBackdrop, isIce, hasAlbumLine, titleIn
     const remKey = typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
     const totKey = typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
     const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-    const common = [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, mediaSourceLabel(media.source), media.coverRev,
+    const common = [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.lyric ? 1 : 0, media.artist, mediaSourceLabel(media.source), media.coverRev,
         media.cover && media.cover.id ? media.cover.id : ''].join('|');
     return {
         rwKey: head + common + '|' + offKey + '|' + remKey + '|' + totKey,
@@ -2487,9 +2501,7 @@ class OverlayRenderer {
                 } else if (rightWidgetPage === 'media') {
                     const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
                     const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
-                    const titleInfo = (media && media.active && media.title)
-                        ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
-                        : null;
+                    const titleInfo = mediaTitleInfo(lRw.cv, media, hasAlbumLine, tElapsed);
                     this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
                     const mk = mediaPageKeys(media, rwRect, showMediaBackdrop, isIceCar, hasAlbumLine, titleInfo);
                     const rwKey = mk.rwKey;
@@ -3370,9 +3382,7 @@ class OverlayRenderer {
         const hasAlbumLine = Boolean(showMediaAlbum && media && media.active && media.title && media.album);
         const isIce = Boolean(ctx.isIce);
         const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
-        const titleInfo = (media && media.active && media.title)
-            ? computeTitleMarquee(lRw.cv, media.title, hasAlbumLine ? 390 : 392, hasAlbumLine ? [33, 30, 28] : [38, 35, 32], hasAlbumLine ? 28 : 32, tElapsed)
-            : null;
+        const titleInfo = mediaTitleInfo(lRw.cv, media, hasAlbumLine, tElapsed);
         this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
         const mk = mediaPageKeys(media, ctx.rwRect, showMediaBackdrop, isIce, hasAlbumLine, titleInfo);
         const rwKey = mk.rwKey;
@@ -4803,6 +4813,7 @@ module.exports = {
     inspectClusterSlotConfig,
     changes,
     changedBands,
+    mediaTitleInfo,
     resolveCornerRightMode,
     formatCornerRightMetric,
     resolveTempThresholds,

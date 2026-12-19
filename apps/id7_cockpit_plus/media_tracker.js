@@ -421,7 +421,25 @@ function paginateTitle(cv, title, maxW, sizes, minSize, elapsedMs) {
 const MARQUEE_EARLY_PASSES = 2;
 const MARQUEE_IDLE_MS = 20000;
 
-function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
+/** The longest start of text that fits maxW at size with '...' after it. */
+function ellipsizeToWidth(cv, text, maxW, size) {
+    const chars = Array.from(text);
+    const dots = '...';
+    let lo = 0, hi = chars.length;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (cv.textWidth(chars.slice(0, mid).join('').replace(/\s+$/, '') + dots, size, BOLD_OPTS) <= maxW) lo = mid;
+        else hi = mid - 1;
+    }
+    const out = chars.slice(0, lo).join('').replace(/\s+$/, '') + dots;
+    return { text: out, textW: cv.textWidth(out, size, BOLD_OPTS) };
+}
+
+/**
+ * opts.noScroll: never scroll; a title too wide at minSize ends in '...' (used for lyric lines, which change every
+ * few seconds: scrolling them kept a 15 Hz repaint and upload going for the whole song next to CarPlay's audio).
+ */
+function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs, opts) {
     const szList = Array.isArray(sizes) && sizes.length ? sizes : [38, 35, 32];
     const minSz = minSize || szList[szList.length - 1] || 32;
     const clean = cleanMediaText(String(title || ''), 220);
@@ -439,6 +457,10 @@ function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
     const overflow = Math.max(0, Math.ceil(textW - maxW));
     if (overflow <= 2) {
         return { text: clean, size: minSz, scrolling: false, offsetPx: 0, overflow: 0, textW };
+    }
+    if (opts && opts.noScroll) {
+        const el = ellipsizeToWidth(cv, clean, maxW, minSz);
+        return { text: el.text, size: minSz, scrolling: false, offsetPx: 0, overflow: 0, textW: el.textW, ellipsized: true };
     }
 
     const START_HOLD_MS = 750;
@@ -1642,15 +1664,22 @@ class MediaTracker {
                 this.trackSinceMs = now;
             }
             this.trackKey = trackIdent;
+            this._lyricTitleChanges = 0;
         } else if (!title) {
             this.trackKey = '';
+            this._lyricTitleChanges = 0;
         }
 
         if (title && title !== this.titleKey) {
+            // the title changing within one song (same track id or artist) is a lyric line (car lyrics in the
+            // title field); from the second such change on, the song's titles are fitted, not scrolled
+            if (this.titleKey && trackIdent === this._titleTrackKey) this._lyricTitleChanges = (this._lyricTitleChanges || 0) + 1;
             this.titleKey = title;
+            this._titleTrackKey = trackIdent;
             this.titleSinceMs = now;
         } else if (!title) {
             this.titleKey = '';
+            this._titleTrackKey = '';
             this.titleSinceMs = 0;
         }
 
@@ -1696,6 +1725,7 @@ class MediaTracker {
             coverRev: this.coverRev,
             trackSinceMs: this.trackSinceMs || now,
             titleSinceMs: this.titleSinceMs || this.trackSinceMs || now,
+            lyric: (this._lyricTitleChanges || 0) >= 2,
             rawShape: h ? h.shape : (m ? (activeMp ? activeMp.source : 'CarPlayMeta') : '--'),
             page: PAGES[this.pageIndex] || 'media',
             bcStep: this.bcStep,

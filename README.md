@@ -45,7 +45,7 @@
 | **`waze-on-cluster`** | 工具 | `2.9.9` | FullView CarPlay / AA 解码器（`1632x720`、`--safe 560x500+536+110`、熄火保活、`0x100` 原生小地图适度放大裁切）与 HUD 投影 |
 | **`robertn_waze_cluster`** | 应用 | `0.8.0` | *Maps on cluster* 车机控制界面（适配识别 `1632x720` 全屏补丁状态） |
 | **`cockpit-fullview`** | 工具 | `1.1.0` | 自动可逆修复旧版 `cluster-render.local.conf` 槽位冲突并禁用重叠原生 C++ 浮窗 |
-| **`id7_cockpit_plus`** | 应用 | `0.9.30` | **Cockpit+ 主程序**：透明度羽化全屏地图、原厂感中央小地图（保留自绘 BC）、GPU 极速车速与偏移校准、`0x40` 精准 BC 切换、弯弧能耗与车辆健康 BC 卡片、自动车型与防黑框适配、简繁英三语与 HUD 增强 |
+| **`id7_cockpit_plus`** | 应用 | `1.9.30` | **Cockpit+ 主程序**：透明度羽化全屏地图、原厂感中央小地图（保留自绘 BC）、GPU 极速车速与偏移校准、`0x40` 精准 BC 切换、弯弧能耗与车辆健康 BC 卡片、自动车型与防黑框适配、简繁英三语与 HUD 增强 |
 
 ### 通过 MGU Store 安装（Releases 源）
 
@@ -114,7 +114,7 @@ npm run bench
 | **`waze-on-cluster`** | Tool | `2.9.9` | FullView CarPlay / AA H.264 decoder (`1632x720`, `--safe 560x500+536+110`, standby keep-alive, centered `0x100` zoom crop) + HUD projection |
 | **`robertn_waze_cluster`** | App | `0.8.0` | *Maps on Cluster* iDrive UI (recognizes `1632x720` FullView patching) |
 | **`cockpit-fullview`** | Tool | `1.1.0` | Reversibly repairs conflicting `cluster-render.local.conf` overrides and disables overlapping native C++ pods |
-| **`id7_cockpit_plus`** | App | `0.9.30` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, adaptive vehicle/anti-blackbox, `zh-CN`/`zh-TW`/`en`, HUD nav & Position Studio |
+| **`id7_cockpit_plus`** | App | `1.9.30` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, adaptive vehicle/anti-blackbox, `zh-CN`/`zh-TW`/`en`, HUD nav & Position Studio |
 
 ### Install via MGU Store (Releases Feed)
 
