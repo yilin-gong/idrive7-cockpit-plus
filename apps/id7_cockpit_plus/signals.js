@@ -1955,7 +1955,7 @@ class SignalHub {
     }
 
     start() {
-        this.startedAt = Date.now();
+        this.startedAtMono = process.hrtime();
         const cfg = (this.ctx.spec && this.ctx.spec.config) || {};
         const S = cfg.scaling || {};
         const sc = (k, raw) => {
@@ -3543,15 +3543,18 @@ class SignalHub {
         const mode = (this.ctx.settings && this.ctx.settings.get('demo')) || 'auto';
         if (mode === 'phev' || mode === 'ice') return true;
         if (mode === 'off') return false;
-        // 'auto': demo only off the car. Once real SOME/IP, UDS or IPC telemetry has arrived it is never demo.
+        // Once real SOME/IP, UDS or IPC telemetry has arrived it is never demo.
         if (this.lastRealSignalT !== 0 || this.ipc.active) return false;
-        // On a head unit (the SOME/IP binding is present) the first signals take a moment at boot: show
-        // '--' placeholders meanwhile instead of fake demo values, and fall back to demo only if nothing
-        // real arrives within DEMO_AUTO_GRACE_MS (a bench head unit with no car behind it).
+        // the explicit charging demo shows at once until a real signal arrives, as it always did
+        if (mode === 'charging') return true;
+        // 'auto': on a head unit (the SOME/IP binding is present) the first signals take a moment at boot:
+        // show '--' placeholders meanwhile instead of fake demo values, and fall back to demo only if
+        // nothing real arrives within DEMO_AUTO_GRACE_MS (a bench head unit with no car behind it).
         const sig = this.ctx.signals;
         if (sig && typeof sig.hasNative === 'function' && sig.hasNative()) {
-            const since = typeof this.startedAt === 'number' ? Date.now() - this.startedAt : 0;
-            return since >= DEMO_AUTO_GRACE_MS;
+            if (!this.startedAtMono) return false;
+            const d = process.hrtime(this.startedAtMono);   // monotonic: a clock step at boot must not end the wait
+            return d[0] * 1e3 + d[1] / 1e6 >= DEMO_AUTO_GRACE_MS;
         }
         return true;
     }

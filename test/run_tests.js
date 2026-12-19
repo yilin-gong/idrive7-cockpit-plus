@@ -4637,6 +4637,9 @@ function inBox(x, y, box) {
             assert.strictEqual(langDetect.detectSystemLanguageInfo({}, null, screens).lang, null, 'LANG=en_US alone must not resolve a language');
             process.env.LANG = 'zh_CN.UTF-8';
             assert.strictEqual(langDetect.detectSystemLanguageInfo({}, null, screens).lang, 'zh-CN');
+            const enBundle = { getStringBundle: () => ({ getString: (k) => (k === 'SID_APP_LANG_DETECT' ? 'en' : '') }) };
+            assert.strictEqual(langDetect.detectSystemLanguageInfo({}, enBundle, screens).lang, 'en',
+                'the text file the HMI loaded outranks a Chinese process environment');
         } finally {
             if (savedLang === undefined) delete process.env.LANG; else process.env.LANG = savedLang;
             if (savedLcAll !== undefined) process.env.LC_ALL = savedLcAll;
@@ -5005,6 +5008,14 @@ function inBox(x, y, box) {
             }
         }
         assert.strictEqual(dimmedOverKombi, 0, 'scrim must not dim stock KOMBI graphics outside the map');
+        let overBright = 0;
+        for (let y = 0; y < h; y += 3) {
+            for (let x = 0; x < w; x += 3) {
+                const bright = ov.fullviewMapAlphaAt(1244 + x + 0.5, 88 + y + 0.5, 52, host, 1);
+                if (aAt(x, y) > 215 * bright + 2) overBright++;
+            }
+        }
+        assert.strictEqual(overBright, 0, 'scrim never covers more than the map does on a bright picture');
 
         const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-scrim-'));
         const mk = () => new OverlayRenderer({ allowPanel: true, wazeStatusPath: path.join(tmpD, 'w.json'), nativeZoomPath: path.join(tmpD, 'z') });
@@ -5032,6 +5043,51 @@ function inBox(x, y, box) {
         rOn.render(model, Object.assign({}, cfg, { rightWidgetScrim: 'off' }), 1100);
         assert.strictEqual(rOn.layers.right_widget.cv.d[(262 * cvOn.w + 60) * 4 + 3], 0);
         [rOn, rOff, rCenter].forEach((r) => r.close());
+
+        // Every page keeps the scrim under its text: the glow and wing backdrops blend over it (no lighter holes)
+        const rPages = mk();
+        const pageCv = new Canvas(w, h);
+        rPages._syncWingScrim(pageCv, { x: 1244, y: 88 }, 215);
+        const scrimBuf = rPages._wingScrim.buf;
+        const holes = (cv) => {
+            let n = 0;
+            for (let i = 3; i < scrimBuf.length; i += 4) if (scrimBuf[i] >= 200 && cv.d[i] < 190) n++;
+            return n;
+        };
+        const tel = { speedKmh: 50, rpm: 1600, stage: 'D', program: 'D', gear: 4, soc: 64, hvKw: 12, battTempC: 24,
+            tpms: { FL: { pressureBar: 2.4, targetBar: 2.4, tempC: 26 }, FR: { pressureBar: 2.4, targetBar: 2.4, tempC: 27 },
+                RL: { pressureBar: 2.6, targetBar: 2.6, tempC: 25 }, RR: { pressureBar: 2.6, targetBar: 2.6, tempC: 26 } } };
+        const phev = { vehicleType: 'phev', engineOn: false, mode: 'ev_drive', isEv: true, isCold: false, alert: null };
+        rPages._paintRightTrip(pageCv, tel, { value: '5.4', unit: 'mi/kWh' }, phev, unitsMod.METRIC_PRESET, { evKmPerKwh: 6.1 });
+        assert.strictEqual(holes(pageCv), 0, 'trip page keeps the scrim');
+        rPages._paintRightTpmsAlerts(pageCv, tel, null, unitsMod.METRIC_PRESET, { profile: phev });
+        assert.strictEqual(holes(pageCv), 0, 'vehicle health page keeps the scrim');
+        rPages._paintRightTpmsAlerts(pageCv, tel, { id: 'tpms', severity: 'red', corner: 'FL', label: 'FL 1.4b', title: 'TIRE FLAT - CRITICAL',
+            heroVal: '1.4 bar', detail: 'Front Left', advice: 'Stop safely' }, unitsMod.METRIC_PRESET, { profile: phev });
+        assert.strictEqual(holes(pageCv), 0, 'tyre alert page keeps the scrim');
+        rPages._paintRightCharging(pageCv, { active: true, finishTimeText: '16:35', remainText: '2h 9m', remainMin: 129, chargeKw: 3.6 }, tel, unitsMod.METRIC_PRESET);
+        assert.strictEqual(holes(pageCv), 0, 'charging page keeps the scrim');
+        rPages._paintRightMedia(pageCv, { active: true, playing: true, title: 'Blinding Lights', artist: 'The Weeknd', remainSec: 120, totalSec: 200 },
+            null, 1244, 88, true, {});
+        assert.strictEqual(holes(pageCv), 0, 'media page without a cover keeps the scrim under its glow');
+
+        // A long title resting between marquee passes stays in its clipped strip (not centred across the canvas)
+        const { computeTitleMarquee: ctm } = require(path.join(APP_DIR, 'media_tracker'));
+        const longT = 'An Extremely Long Song Title That Cannot Fit Inside The Right Widget Card At Any Size';
+        const probeInfo = ctm(pageCv, longT, 392, [38, 35, 32], 32, 0);
+        const cyc = 750 + Math.max(900, Math.round((probeInfo.overflow / 75) * 1000)) + 950 + Math.max(700, Math.round((probeInfo.overflow / 95) * 1000));
+        const restInfo = ctm(pageCv, longT, 392, [38, 35, 32], 32, 2 * cyc + 5000);
+        assert.strictEqual(restInfo.resting, true);
+        const titleCv = new Canvas(w, h);
+        rPages._drawMarqueeTitle(titleCv, restInfo, 220, 324, 392);
+        let outside = 0;
+        for (let y = 270; y < 345; y++) {
+            for (let x = 0; x < w; x++) {
+                if ((x < 20 || x > 420) && titleCv.d[(y * w + x) * 4 + 3] > 0) outside++;
+            }
+        }
+        assert.strictEqual(outside, 0, 'resting title stays inside the 392 px strip');
+        rPages.close();
         fs.rmSync(tmpD, { recursive: true, force: true });
     });
 
@@ -5106,10 +5162,15 @@ function inBox(x, y, box) {
         const offCar = mkHub(null);
         assert.strictEqual(offCar.isDemoActive(), true, 'off the car demo auto shows demo data');
         const onCar = mkHub({ hasNative: () => true, watch: () => Promise.resolve({ available: false, shutdown: () => Promise.resolve() }) });
-        onCar.startedAt = Date.now();
+        onCar.startedAtMono = process.hrtime();
         assert.strictEqual(onCar.isDemoActive(), false, 'head unit at boot: placeholders, not demo values');
-        onCar.startedAt = Date.now() - 21000;
+        const nowHr = process.hrtime();
+        onCar.startedAtMono = [nowHr[0] - 21, nowHr[1]];
         assert.strictEqual(onCar.isDemoActive(), true, 'bench head unit with no car: demo after the grace period');
+        values.demo = 'charging';
+        onCar.startedAtMono = process.hrtime();
+        assert.strictEqual(onCar.isDemoActive(), true, "the explicit charging demo shows at once, as before");
+        values.demo = 'auto';
         onCar.lastRealSignalT = Date.now();
         assert.strictEqual(onCar.isDemoActive(), false, 'real signals end demo for good');
 
@@ -5132,8 +5193,12 @@ function inBox(x, y, box) {
         r.onReady = () => { readyTicks++; };
         r.connect();
         const model = { units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice' }, telemetry: { speedKmh: 0 }, efficiency: {} };
+        let unhosts = 0;
+        r.cr.unhost = () => { unhosts++; };
         r.render(model, { enabled: true, mapHostMode: 'fullview_dials' }, 1000);
         assert.strictEqual(hosts.length, 0, 'no host before ready: it would go out without mask_mode');
+        r.render(model, { enabled: true, mapHostMode: 'center_panel' }, 1010);
+        assert(unhosts >= 1, 'leaving FullView while cluster-render is down still drops the kept host');
         r.cr.emit('ready');
         assert.strictEqual(readyTicks, 0, 'ready tick runs outside the client event');
         await new Promise((res) => setImmediate(res));

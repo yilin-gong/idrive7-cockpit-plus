@@ -143,31 +143,38 @@ function buildPreviewAlertByKey(key, units, seq, liveTpms) {
     return null;
 }
 
+// Monotonic milliseconds: wall-clock steps (GPS / network time at boot) must not stretch or end a window.
+function monoMs() {
+    const t = process.hrtime();
+    return t[0] * 1e3 + t[1] / 1e6;
+}
+
 /**
- * Event-loop lag, CPU and cluster upload rate over 10 s windows (Node 8: hrtime + cpuUsage, no perf_hooks).
- * Shown on the DIAG page; a stall of 500 ms or more is logged (at most once a minute) with its time, so it
- * can be lined up with a CarPlay audio dropout.
+ * Event-loop lag, CPU and the bytes the renderer hands to cluster-render, over 10 s windows (Node 8: hrtime +
+ * cpuUsage, no perf_hooks). Shown on the DIAG page; a stall of 500 ms or more is logged (at most once a
+ * minute) with its time, so it can be lined up with a CarPlay audio dropout. A window holds ~100 samples, so
+ * it reports p90 and the maximum (a p99 of 100 samples is just the maximum again).
  */
 function createPerfMonitor(log, bytesFn) {
     const INTERVAL_MS = 100;
     const WINDOW_MS = 10000;
-    const stats = { lagP99: 0, lagMax: 0, cpuPct: 0, uploadKBs: 0, worstLag: 0, worstAt: 0, windows: 0 };
+    const stats = { lagP90: 0, lagMax: 0, cpuPct: 0, sentKBs: 0, worstLag: 0, worstAtMono: 0, windows: 0 };
     let last = process.hrtime();
     let lags = [];
-    let windowStart = Date.now();
+    let windowStart = monoMs();
     let cpuLast = process.cpuUsage();
     let wallLast = process.hrtime();
     let bytesLast = bytesFn();
-    let lastWarnAt = 0;
+    let lastWarnAt = -Infinity;
     const timer = setInterval(() => {
         const d = process.hrtime(last);
         last = process.hrtime();
         lags.push(Math.max(0, d[0] * 1e3 + d[1] / 1e6 - INTERVAL_MS));
-        const now = Date.now();
+        const now = monoMs();
         if (now - windowStart < WINDOW_MS) return;
         const sorted = lags.slice().sort((a, b) => a - b);
         stats.lagMax = sorted.length ? sorted[sorted.length - 1] : 0;
-        stats.lagP99 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] : 0;
+        stats.lagP90 = sorted.length ? sorted[Math.floor((sorted.length - 1) * 0.9)] : 0;
         const cpu = process.cpuUsage(cpuLast);
         cpuLast = process.cpuUsage();
         const wd = process.hrtime(wallLast);
@@ -175,17 +182,17 @@ function createPerfMonitor(log, bytesFn) {
         const wallUs = wd[0] * 1e6 + wd[1] / 1e3;
         stats.cpuPct = wallUs > 0 ? ((cpu.user + cpu.system) / wallUs) * 100 : 0;
         const bytes = bytesFn();
-        stats.uploadKBs = wallUs > 0 ? ((bytes - bytesLast) / 1024) / (wallUs / 1e6) : 0;
+        stats.sentKBs = wallUs > 0 ? ((bytes - bytesLast) / 1024) / (wallUs / 1e6) : 0;
         bytesLast = bytes;
         if (stats.lagMax > stats.worstLag) {
             stats.worstLag = stats.lagMax;
-            stats.worstAt = now;
+            stats.worstAtMono = now;
         }
         stats.windows++;
         if (stats.lagMax >= 500 && now - lastWarnAt >= 60000) {
             lastWarnAt = now;
-            log.warn('event loop stalled ' + Math.round(stats.lagMax) + ' ms (p99 ' + Math.round(stats.lagP99) + ' ms, cpu ' +
-                stats.cpuPct.toFixed(0) + '%, upload ' + stats.uploadKBs.toFixed(0) + ' KB/s) at ' + new Date(now).toISOString());
+            log.warn('event loop stalled ' + Math.round(stats.lagMax) + ' ms (p90 ' + Math.round(stats.lagP90) + ' ms, cpu ' +
+                stats.cpuPct.toFixed(0) + '%, sent ' + stats.sentKBs.toFixed(0) + ' KB/s) at ' + new Date().toISOString());
         }
         lags = [];
         windowStart = now;
@@ -196,10 +203,15 @@ function createPerfMonitor(log, bytesFn) {
 
 function formatPerfLine(stats) {
     if (!stats || !stats.windows) return 'Load: measuring...';
-    const ago = stats.worstAt ? Math.round((Date.now() - stats.worstAt) / 60000) : 0;
-    return 'Loop lag p99 ' + Math.round(stats.lagP99) + ' ms, max ' + Math.round(stats.lagMax) + ' ms (worst ' +
-        Math.round(stats.worstLag) + ' ms, ' + ago + ' min ago) | CPU ' + stats.cpuPct.toFixed(0) + '% | Upload ' +
-        stats.uploadKBs.toFixed(0) + ' KB/s';
+    const ago = stats.worstAtMono ? Math.round((monoMs() - stats.worstAtMono) / 60000) : 0;
+    return 'Loop lag p90 ' + Math.round(stats.lagP90) + ' ms, max ' + Math.round(stats.lagMax) + ' ms (worst ' +
+        Math.round(stats.worstLag) + ' ms, ' + ago + ' min ago) | CPU ' + stats.cpuPct.toFixed(0) + '% | Sent ' +
+        stats.sentKBs.toFixed(0) + ' KB/s';
+}
+
+// The DIAG temperature tags: unchanged in English, the cluster's short Chinese words otherwise.
+function tempLabel(en, key) {
+    return getLanguage() === 'en' ? en : tr(key);
 }
 
 function formatLanguageLine(info, pref) {
@@ -208,8 +220,14 @@ function formatLanguageLine(info, pref) {
     if (raw !== undefined && raw !== null && typeof raw === 'object') {
         try { raw = JSON.stringify(raw); } catch (e) { raw = String(raw); }
     }
-    return 'App ' + (li.ui || '?') + ' (pref ' + (pref || 'auto') + ') | HMI ' + (li.system || 'unknown') + ' via ' +
-        (li.source || 'none') + (raw !== undefined ? ' raw=' + String(raw).slice(0, 40) + ' (' + li.rawType + (li.kind ? ', ' + li.kind : '') + ')' : '');
+    let hmi = li.hmiRaw;
+    if (hmi !== undefined && hmi !== null && typeof hmi === 'object') {
+        try { hmi = JSON.stringify(hmi); } catch (e) { hmi = String(hmi); }
+    }
+    return 'App ' + (li.ui || '?') + ' (pref ' + (pref || 'auto') + ') | HMI ' + (li.system || 'unknown') + (li.weak ? ' (weak)' : '') +
+        ' via ' + (li.source || 'none') +
+        (raw !== undefined ? ' raw=' + String(raw).slice(0, 40) + ' (' + li.rawType + (li.kind ? ', ' + li.kind : '') + ')' : '') +
+        ' | HMIContext=' + (hmi !== undefined ? String(hmi).slice(0, 40) + ' (' + li.hmiRawType + ', ' + li.hmiKind + ')' : 'none yet');
 }
 
 function createBackgroundRuntime(bg) {
@@ -390,57 +408,69 @@ function createBackgroundRuntime(bg) {
         } catch (e) { log.warn('media fast: ' + (e.message || e)); }
     };
 
-    hub.onCallStateChange = () => {
-        try { state.tick(Date.now(), false); } catch (e) { log.warn('call tick: ' + (e.message || e)); }
-    };
-    hub.start();
-    if (hub.mediaTracker) {
-        hub.mediaTracker.onBcClick = () => {
-            try { state.tick(Date.now(), false); } catch (e) { log.warn('bc tick: ' + (e.message || e)); }
+    // From here on the runtime owns timers, SOME/IP watches and a socket: if building it fails, tear that down
+    // so a retry (start() after a failed background()) does not leave a second renderer and hub running.
+    let timer = null;
+    try {
+        hub.onCallStateChange = () => {
+            try { state.tick(Date.now(), false); } catch (e) { log.warn('call tick: ' + (e.message || e)); }
         };
-        hub.mediaTracker.onMediaChange = () => {
-            if (!mediaFastTimer) {
-                mediaFastTimer = setTimeout(flushMediaFast, 25);
-                if (mediaFastTimer && typeof mediaFastTimer.unref === 'function') mediaFastTimer.unref();
-            }
-        };
-    }
-    renderer.onHostStateChange = () => {
-        try { state.tick(Date.now(), false); } catch (e) { log.warn('host tick: ' + (e.message || e)); }
-    };
-    renderer.connect();
-    hub.syncDemand(settings.values, { diagVisible: false });
-
-    settings.onChange(() => {
-        setLanguage(settings.get('uiLanguage') || 'auto');
-        hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
-        const nowEnabled = settings.get('enabled') !== false;
-        if (!prevEnabled && nowEnabled) {
-            if (hub.mediaTracker && typeof hub.mediaTracker.refresh === 'function') {
-                hub.mediaTracker.refresh();
-            }
-            hub.pollNow().then(() => state.tick(Date.now(), true)).catch(() => {});
+        hub.start();
+        if (hub.mediaTracker) {
+            hub.mediaTracker.onBcClick = () => {
+                try { state.tick(Date.now(), false); } catch (e) { log.warn('bc tick: ' + (e.message || e)); }
+            };
+            hub.mediaTracker.onMediaChange = () => {
+                if (!mediaFastTimer) {
+                    mediaFastTimer = setTimeout(flushMediaFast, 25);
+                    if (mediaFastTimer && typeof mediaFastTimer.unref === 'function') mediaFastTimer.unref();
+                }
+            };
         }
-        prevEnabled = nowEnabled;
-        state.tick(Date.now(), true);
-    });
-    if (bg && typeof bg.onSystemLanguageChange === 'function') {
-        bg.onSystemLanguageChange(() => {
-            if ((settings.get('uiLanguage') || 'auto') === 'auto') {
-                setLanguage('auto');
-                state.tick(Date.now(), true);
-            }
-        });
-    }
+        renderer.onHostStateChange = () => {
+            try { state.tick(Date.now(), false); } catch (e) { log.warn('host tick: ' + (e.message || e)); }
+        };
+        renderer.connect();
+        hub.syncDemand(settings.values, { diagVisible: false });
 
-    const timer = setInterval(() => {
-        try { state.tick(Date.now(), false); } catch (e) { log.warn('tick: ' + (e.message || e)); }
-    }, 250);
-    // No synchronous first render here: it blocked start-up (and MainApp's ACTIVE report) for a whole
-    // frame before cluster-render had even answered. The first frame goes on 'ready'; the 250 ms
-    // interval covers a missing or slow cluster-render.
-    renderer.onReady = () => state.tick(Date.now(), false);
-    state.perf = createPerfMonitor(log, () => renderer.bytesSent);
+        settings.onChange(() => {
+            setLanguage(settings.get('uiLanguage') || 'auto');
+            hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
+            const nowEnabled = settings.get('enabled') !== false;
+            if (!prevEnabled && nowEnabled) {
+                if (hub.mediaTracker && typeof hub.mediaTracker.refresh === 'function') {
+                    hub.mediaTracker.refresh();
+                }
+                hub.pollNow().then(() => state.tick(Date.now(), true)).catch(() => {});
+            }
+            prevEnabled = nowEnabled;
+            state.tick(Date.now(), true);
+        });
+        if (bg && typeof bg.onSystemLanguageChange === 'function') {
+            bg.onSystemLanguageChange(() => {
+                if ((settings.get('uiLanguage') || 'auto') === 'auto') {
+                    setLanguage('auto');
+                    state.tick(Date.now(), true);
+                }
+            });
+        }
+
+        timer = setInterval(() => {
+            try { state.tick(Date.now(), false); } catch (e) { log.warn('tick: ' + (e.message || e)); }
+        }, 250);
+        // No synchronous first render here: it blocked start-up (and MainApp's ACTIVE report) for a whole
+        // frame before cluster-render had even answered. The first frame goes on 'ready'; the 250 ms
+        // interval covers a missing or slow cluster-render.
+        renderer.onReady = () => state.tick(Date.now(), false);
+        state.perf = createPerfMonitor(log, () => renderer.bytesSent);
+
+    } catch (e) {
+        if (timer) clearInterval(timer);
+        try { if (state.perf) state.perf.stop(); } catch (e2) { /* ignore */ }
+        try { hub.stop(); } catch (e2) { /* ignore */ }
+        try { renderer.close(); } catch (e2) { /* ignore */ }
+        throw e;
+    }
 
     return state;
 }
@@ -494,7 +524,7 @@ mgu.run({
             }
             try { ui.text('BTN_READ_NOW', tr('Read UDS Sensors Now')); } catch (e) { /* ignore */ }
             if (!lastProbeActive) {
-                try { ui.text('BTN_PROBE_BRAKE', tr('Record 30s Brake Probe')); } catch (e) { /* ignore */ }
+                try { ui.text('BTN_PROBE_BRAKE', tr('Record 30s Brake & HUD Nav Probe')); } catch (e) { /* ignore */ }
             }
         };
         syncUiLanguage(true);
@@ -627,10 +657,10 @@ mgu.run({
             const verPrefix = (ctx.spec && ctx.spec.version) ? ('v' + ctx.spec.version + '  |  ') : '';
             const stateTag = verPrefix + (!enabled ? tr('Metrics Paused')
                 : (renderer.ready ? tr('Metrics Active') : tr('Waiting for cluster-render')) +
-                  '  |  ' + (t.demo ? tr('Demo') : tr('Live')) + ' ' + model.profile.mode.toUpperCase().replace('_', ' ') +
+                  '  |  ' + (t.demo ? tr('Demo') : tr('Live')) + ' ' + tr(model.profile.mode.toUpperCase().replace('_', ' ')) +
                   clusterNote);
 
-            const socPart = (typeof t.soc === 'number' && isFinite(t.soc)) ? ('SOC ' + Math.round(t.soc) + '%')
+            const socPart = (typeof t.soc === 'number' && isFinite(t.soc)) ? (tr('SOC') + ' ' + Math.round(t.soc) + '%')
                 : (tr('OIL') + ' ' + fmtTempAscii(t.oilTempC, units));
             const gearPart = sum.isCharging ? (tr('Stage') + ' P') : (sum.inNormalD ? (tr('Gear') + ' D' + Math.round(t.gear)) : (tr('Stage') + ' ' + (t.stage || '--')));
             const detailLine = hero.value + ' ' + hero.unit +
@@ -663,15 +693,14 @@ mgu.run({
             const clusLine = mapModeLbl +
                 '  |  ' + tr('Widgets') + ': ' + (rwParts.length ? rwParts.join('+') : tr('Off')) +
                 (clusExtras.length ? ('  |  +' + clusExtras.join('/')) : '') +
-                '  |  ' + tr('Gear') + ': ' + (settings.get('gearDisplay') || 'below_speed');
+                '  |  ' + tr('Gear') + ': ' + tr(settings.display('gearDisplay'));
             setTwoRow('TAB_CLUSTER', tr('Cluster'), clusLine);
 
-            const hwMode = settings.get('hudHeadway') || 'full';
-            const hudLine = tr('Nav') + ': ' + (settings.get('hudNavMode') || 'own_nav_minimap') +
-                '  |  ' + tr('Headway') + ': ' + hwMode +
-                '  |  ' + (settings.get('hudLine1') || 'efficiency_gear') +
-                '/' + (settings.get('hudLine2') || 'power') +
-                '/' + (settings.get('hudLine3') || 'brake');
+            const hudLine = tr('Nav') + ': ' + tr(settings.display('hudNavMode')) +
+                '  |  ' + tr('Headway') + ': ' + tr(settings.display('hudHeadway')) +
+                '  |  ' + tr(settings.display('hudLine1')) +
+                '/' + tr(settings.display('hudLine2')) +
+                '/' + tr(settings.display('hudLine3'));
             setTwoRow('TAB_HUD', tr('HUD'), hudLine);
         }
 
@@ -788,7 +817,7 @@ mgu.run({
             const chg = t.charging || {};
             const chgKw = (typeof chg.chargeKw === 'number' && isFinite(chg.chargeKw)) ? (chg.chargeKw.toFixed(1) + ' kW') : '-- kW';
             const chgAmps = chg.maxAmps ? (' (' + Math.round(chg.maxAmps) + 'A)') : '';
-            const chgRem = chg.remainText ? (' (' + chg.remainText + ' left)') : '';
+            const chgRem = chg.remainText ? (' (' + chg.remainText + ' ' + tr('remaining') + ')') : '';
             const chgHvV = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? (' | Pack: ' + Math.round(t.hvVolts) + 'V') : '';
             const tzOff = typeof t.localClockOffsetMin === 'number'
                 ? (' | TZ: UTC' + (t.localClockOffsetMin >= 0 ? '+' : '') + (t.localClockOffsetMin / 60).toFixed(t.localClockOffsetMin % 60 === 0 ? 0 : 1) +
@@ -860,11 +889,11 @@ mgu.run({
             setTwoRow(
                 'DIAG_TEMPS',
                 'Engine, Gearbox & Cabin Temperatures',
-                'Oil: ' + fmtTempAscii(t.oilTempC, units) +
-                    ' | Cool: ' + fmtTempAscii(t.coolantTempC, units) +
-                    ' | GBX: ' + fmtTempAscii(t.gearboxOilC, units) +
-                    ' | Cabin: ' + fmtTempAscii(t.cabinTempC, units) + rawCabinTag + hvacTag +
-                    ' | IAT: ' + fmtTempAscii(t.iatC, units)
+                tempLabel('Oil', 'OIL') + ': ' + fmtTempAscii(t.oilTempC, units) +
+                    ' | ' + tempLabel('Cool', 'CL') + ': ' + fmtTempAscii(t.coolantTempC, units) +
+                    ' | ' + tempLabel('GBX', 'GBX') + ': ' + fmtTempAscii(t.gearboxOilC, units) +
+                    ' | ' + tempLabel('Cabin', 'CABIN') + ': ' + fmtTempAscii(t.cabinTempC, units) + rawCabinTag + hvacTag +
+                    ' | ' + tempLabel('IAT', 'IAT') + ': ' + fmtTempAscii(t.iatC, units)
             );
 
             const gearDesc = sum.inNormalD

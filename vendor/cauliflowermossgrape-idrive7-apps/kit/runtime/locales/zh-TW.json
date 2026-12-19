@@ -461,5 +461,7 @@
   "Language & App Load": "語言與運行負載",
   "Right widget backdrop over the map": "右側組件地圖遮罩",
   "Strong backdrop": "加強遮罩",
-  "Light backdrop (more map visible)": "輕度遮罩 (地圖更清晰)"
+  "Light backdrop (more map visible)": "輕度遮罩 (地圖更清晰)",
+  "GAS COLD": "燃油冷車",
+  "GAS WARM": "燃油熱車"
 }

@@ -26,7 +26,8 @@ const { Display } = require('./display');
 const { HmiText } = require('./hmi-text');
 const { listSheet } = require('./sheet');
 const { t: translate, getLanguage, setLanguage, setSystemLanguage, getSystemLanguage, normalizeLanguage, classifyLanguage,
-    findLanguageEnum, setLanguageEnum, getLanguageEnum, noteLanguageSource } = require('./i18n');
+    findLanguageEnum, setLanguageEnum, getLanguageEnum, noteLanguageSource, noteHmiLanguage, setSystemLanguageWeak,
+    isSystemLanguageWeak } = require('./i18n');
 const { detectSystemLanguageInfo: detectLanguageFromProbes } = require('./lang-detect');
 
 let RHMI_STRINGS = null;
@@ -162,7 +163,8 @@ class Ui {
         const choice = (langChoice && langChoice !== 'auto') ? String(langChoice) : 'auto';
         const resolved = setLanguage(choice);
         const sysLang = getSystemLanguage();
-        const shouldPushBundle = choice !== 'auto' || Boolean(sysLang) || this._bundleOverridden;
+        // In auto mode a weak English guess (an SDK default field) must not overwrite the text file the HMI loaded.
+        const shouldPushBundle = choice !== 'auto' || (Boolean(sysLang) && !isSystemLanguageWeak()) || this._bundleOverridden;
         if (choice !== 'auto') this._bundleOverridden = true;
         const tasks = [];
         if (shouldPushBundle && RHMI_STRINGS && this.rhmi) {
@@ -555,6 +557,15 @@ function detectSystemLanguage(app, rhmi) {
     return detectSystemLanguageInfo(app, rhmi).lang;
 }
 
+function safeJson(v) {
+    try {
+        const out = JSON.stringify(v);
+        return out === undefined ? String(v) : out;
+    } catch (e) {
+        return '[' + typeof v + ']';
+    }
+}
+
 // The interface config the kit's signals binding uses for HMIContext carries the CommonTypes.Language
 // enum on the unit; read it once if the HMI hands the language over as a number.
 let languageEnumTried = false;
@@ -604,25 +615,32 @@ async function runInner(impl) {
     active();
     const det = detectSystemLanguageInfo(app, app.rhmiApplication);
     log.info('language probes: ' + (det.probes.length
-        ? det.probes.map((p) => p.src + '=' + JSON.stringify(p.raw) + '>' + (p.lang || '?')).join(', ')
+        ? det.probes.map((p) => p.src + '=' + safeJson(p.raw) + '>' + (p.lang || '?')).join(', ')
         : '(none answered)') + (app.rhmiApplication ? '' : ' [no RHMI application: background start]'));
     const settings = new Settings(SPEC.settings);
     const cached = normalizeLanguage(settings.values._lastDetectedLang);
     let detectedLang = det.lang;
-    // A plain SDK/default field saying English is no evidence against a Chinese HMI seen before: keep that.
-    if (detectedLang === 'en' && !det.marker && (cached === 'zh-CN' || cached === 'zh-TW')) {
+    // A plain SDK/default field saying English is no evidence against a Chinese HMI seen before: keep that. But if
+    // the very source the Chinese came from now says English, the head unit was switched: follow it.
+    const cacheSrc = settings.values._lastDetectedSrc;
+    const sameSourceSaysEn = det.probes.some((p) => p.src === cacheSrc && p.lang === 'en');
+    if (detectedLang === 'en' && !det.marker && (cached === 'zh-CN' || cached === 'zh-TW') && !sameSourceSaysEn) {
         log.info('system language: weak en from ' + det.source + ', keeping the last HMI language ' + cached);
         detectedLang = null;
     }
     if (detectedLang) {
         setSystemLanguage(detectedLang);
+        // weak: English only from an SDK default field; it sets the app's own language but is never cached and
+        // never pushed into the iDrive menus (Ui.applyLanguage)
+        const strong = det.marker || detectedLang === 'zh-CN' || detectedLang === 'zh-TW' || sameSourceSaysEn;
+        setSystemLanguageWeak(!strong);
         noteLanguageSource('start: ' + det.source, det.raw, classifyLanguage(det.raw).kind);
-        log.info('detected system language: ' + detectedLang + ' (' + det.source + ')');
-        // Cache only real evidence (the bundle marker or a Chinese answer), and also on a fresh install: a later
-        // background-only start (no RHMI application, so no bundle to read) depends on it.
-        const strong = det.marker || detectedLang === 'zh-CN' || detectedLang === 'zh-TW';
-        if (strong && settings.values._lastDetectedLang !== detectedLang) {
+        log.info('detected system language: ' + detectedLang + ' (' + det.source + (strong ? '' : ', weak') + ')');
+        // Cache only real evidence, and also on a fresh install: a later background-only start (no RHMI
+        // application, so no bundle to read) depends on it.
+        if (strong && (settings.values._lastDetectedLang !== detectedLang || settings.values._lastDetectedSrc !== det.source)) {
             settings.values._lastDetectedLang = detectedLang;
+            settings.values._lastDetectedSrc = det.source;
             try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }
         }
     } else if (cached) {
@@ -635,22 +653,27 @@ async function runInner(impl) {
     const seenRaw = Object.create(null);
     const onSysLang = (raw) => {
         let info = classifyLanguage(raw);
-        if (!info.lang && info.kind === 'unmapped' && /^\s*\d+\s*$/.test(String(raw)) && loadLanguageEnum()) {
+        // a number, bare or inside a struct: map it through the enum table of the HMIContext interface config
+        if (!info.lang && info.kind === 'unmapped' && !getLanguageEnum() && loadLanguageEnum()) {
             info = classifyLanguage(raw);
         }
         const norm = info.lang;
-        const rawKey = typeof raw + ':' + (typeof raw === 'object' ? JSON.stringify(raw) : String(raw));
+        noteHmiLanguage(raw, norm ? info.kind : 'UNMAPPED');
+        const rawText = typeof raw === 'object' ? safeJson(raw) : String(raw);
+        const rawKey = typeof raw + ':' + rawText;
         if (!seenRaw[rawKey]) {
             // each distinct value once, so one log settles how this head unit reports its language
             seenRaw[rawKey] = true;
-            const line = 'HMI display language raw=' + (typeof raw === 'object' ? JSON.stringify(raw) : String(raw)) +
-                ' (' + typeof raw + ') -> ' + (norm ? norm + ' [' + info.kind + (info.name ? ' ' + info.name : '') + ']' : 'UNMAPPED');
+            const line = 'HMI display language raw=' + rawText + ' (' + typeof raw + ') -> ' +
+                (norm ? norm + ' [' + info.kind + (info.name ? ' ' + info.name : '') + ']' : 'UNMAPPED');
             if (norm) log.info(line); else log.warn(line);
         }
         if (!norm) return;
         noteLanguageSource('HMIContext', raw, info.kind);
-        if (settings.values._lastDetectedLang !== norm) {
+        setSystemLanguageWeak(false);
+        if (settings.values._lastDetectedLang !== norm || settings.values._lastDetectedSrc !== 'HMIContext') {
             settings.values._lastDetectedLang = norm;
+            settings.values._lastDetectedSrc = 'HMIContext';
             try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }
         }
         if (norm === getSystemLanguage()) return;

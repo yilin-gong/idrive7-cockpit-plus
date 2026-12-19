@@ -491,6 +491,27 @@ function fitTextLine(cv, str, maxW, sizes, fontName) {
     return { text: cps.join('').trim() + '...', size: minSz };
 }
 
+/**
+ * Write one RGBA pixel. Over an empty pixel it is a plain write (what these painters always did); over a pixel
+ * that already holds something (the FullView wing scrim) it blends src-over, so a soft glow or a translucent
+ * track never punches a lighter hole into the dark panel under the text.
+ */
+function putPixelOver(d, o, r, g, b, a) {
+    const da = d[o + 3];
+    if (da === 0 || a >= 255) {
+        d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a;
+        return;
+    }
+    const sa = a / 255;
+    const ea = da / 255;
+    const oa = sa + ea * (1 - sa);
+    const k = ea * (1 - sa);
+    d[o] = Math.round((r * sa + d[o] * k) / oa);
+    d[o + 1] = Math.round((g * sa + d[o + 1] * k) / oa);
+    d[o + 2] = Math.round((b * sa + d[o + 2] * k) / oa);
+    d[o + 3] = Math.round(oa * 255);
+}
+
 function paintRadialGlow(cv, cx, cy, radius, rgb, peakAlpha) {
     const r0 = rgb && typeof rgb[0] === 'number' ? rgb[0] : 56;
     const g0 = rgb && typeof rgb[1] === 'number' ? rgb[1] : 178;
@@ -513,11 +534,7 @@ function paintRadialGlow(cv, cx, cy, radius, rgb, peakAlpha) {
             const fall = 1 - d2;
             const a = Math.round(peakAlpha * fall * fall);
             if (a <= 0) continue;
-            const o = (rowOff + x) * 4;
-            d[o] = r0;
-            d[o + 1] = g0;
-            d[o + 2] = b0;
-            d[o + 3] = a;
+            putPixelOver(d, (rowOff + x) * 4, r0, g0, b0, a);
         }
     }
 }
@@ -603,7 +620,7 @@ function paintNaturalGlassPlate(cv, radius, opts) {
     cv.strokeRoundRect(bx + inset, by + inset, w, h, r, rimWidth, rimCol);
 }
 
-function fillSlantBar(cv, x0, y, w, h, fillW, col) {
+function fillSlantBar(cv, x0, y, w, h, fillW, col, overScrim) {
     if (fillW <= 0) return;
     const rgba = Array.isArray(col) ? col : [69, 214, 255, 255];
     const [r, g, b, a] = [rgba[0], rgba[1], rgba[2], rgba[3] !== undefined ? rgba[3] : 255];
@@ -618,7 +635,8 @@ function fillSlantBar(cv, x0, y, w, h, fillW, col) {
         for (let px = x0; px < rowEnd; px++) {
             if (px < 0 || px >= cv.w) continue;
             const o = (py * cv.w + px) * 4;
-            d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a;
+            if (overScrim) putPixelOver(d, o, r, g, b, a);
+            else { d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a; }
         }
         // Subtle 1px dark outline at slant edge
         if (slant >= 0 && rowEnd >= x0 && rowEnd < cv.w) {
@@ -757,11 +775,11 @@ function paintWingContrastBackdrop(cv, cx, cy, glowRgb, glowAlpha, opts) {
             if (da <= 0.004 && sa <= 0.004) continue;
             const oa = sa + da * (1 - sa);
             if (oa <= 0.004) continue;
-            const idx = (rowOff + x) * 4;
-            d[idx] = Math.round((r0 * sa + 6 * da * (1 - sa)) / oa);
-            d[idx + 1] = Math.round((g0 * sa + 11 * da * (1 - sa)) / oa);
-            d[idx + 2] = Math.round((b0 * sa + 19 * da * (1 - sa)) / oa);
-            d[idx + 3] = Math.round(oa * 255);
+            putPixelOver(d, (rowOff + x) * 4,
+                Math.round((r0 * sa + 6 * da * (1 - sa)) / oa),
+                Math.round((g0 * sa + 11 * da * (1 - sa)) / oa),
+                Math.round((b0 * sa + 19 * da * (1 - sa)) / oa),
+                Math.round(oa * 255));
         }
     }
 }
@@ -1062,9 +1080,10 @@ function formatLeadHeadwayParts(lead, units, mode) {
 // In fullview_dials the hosted map is fully opaque under the right widget (the bezel mask only fades the
 // outer dial ring), and the widget's colours were made for the black KOMBI face: on a busy or light map the
 // labels drop to about 1.5:1 contrast. A dark rounded panel painted into the widget's own canvas restores
-// about 7:1 (day) / 9.5:1 (night). It follows the map: it is weighted by the bezel mask's alpha, so the stock
-// KOMBI graphics that already show through stay untouched, and it ramps in over the left edge so there is no
-// seam where the map continues past the widget.
+// most of the contrast the black KOMBI face gives. It follows the map: it is weighted by the bezel mask's alpha
+// for a bright picture (the least the shader ever covers), so it never darkens more of the stock KOMBI graphics
+// than the map itself already covers on any picture, and it ramps in over the left edge so there is no seam
+// where the map continues past the widget.
 const WING_SCRIM_RGB = [6, 11, 19];
 const WING_SCRIM_LEVELS = { auto: 215, strong: 235, light: 180, off: 0 };
 const WING_SCRIM_CENTER = { x: 213, y: 262 };   // canvas coords (world 1457,350 at the default rect)
@@ -1080,9 +1099,11 @@ function sminMask(a, b, k) {
 
 /**
  * The hosted map's alpha at world (wx, wy) under mask_mode 1 (dials), as the shader that native/fullview-patch.js
- * puts into cluster-render computes it for a dark picture (luma 0). host: the hosted rect {x, y, w, h}.
+ * puts into cluster-render computes it. host: the hosted rect {x, y, w, h}. dayBoost: the shader's
+ * smoothstep(0.60, 0.90, luma) of the picture, 0 for a dark map (the default) up to 1 for a bright one.
  */
-function fullviewMapAlphaAt(wx, wy, featherPx, host) {
+function fullviewMapAlphaAt(wx, wy, featherPx, host, dayBoostIn) {
+    const dayBoost = typeof dayBoostIn === 'number' ? clampUnit(dayBoostIn) : 0;
     if (wx < host.x || wx >= host.x + host.w || wy < host.y || wy >= host.y + host.h) return 0;
     const ax = Math.abs(wx - 960);
     const fPx = Math.min(160, Math.max(28, featherPx > 1 ? featherPx : 52));
@@ -1103,11 +1124,13 @@ function fullviewMapAlphaAt(wx, wy, featherPx, host) {
     const sdTop = (86 + 26 * tTop * tTop) - wy;
     const tBot = Math.min(1, ax / 560);
     const sdBot = wy - (606 - 8 * tBot * tBot);
-    const fTop = Math.min(92, Math.max(24, fPx * 0.85));
+    const fSide = fPx * (1 + 0.35 * dayBoost);
+    const fTop = Math.min(92, Math.max(24, fPx * (0.85 + 0.25 * dayBoost)));
     const fBot = Math.min(64, Math.max(28, fPx * 0.85));
-    let nd = -sminMask(-(sdSide / fPx), -(sdTop / fTop), 0.45);
+    let nd = -sminMask(-(sdSide / fSide), -(sdTop / fTop), 0.45);
     nd = -sminMask(-nd, -(sdBot / fBot), 0.45);
-    const m = 1 - smoothUnit(-1, 0, nd);
+    let m = 1 - smoothUnit(-1, 0, nd);
+    m = m * (1 - 0.35 * dayBoost * (1 - m));
     return m <= 0.002 ? 0 : m;
 }
 
@@ -1125,7 +1148,7 @@ function buildWingScrim(w, h, ox, oy, alpha, featherPx, host) {
             if (sq >= 1.06) continue;
             const shape = 1 - smoothUnit(0.88, 1.06, sq);
             const ramp = clampUnit((x + 0.5) / WING_SCRIM_LEFT_RAMP);
-            const map = fullviewMapAlphaAt(ox + x + 0.5, oy + y + 0.5, featherPx, host);
+            const map = fullviewMapAlphaAt(ox + x + 0.5, oy + y + 0.5, featherPx, host, 1);
             const a = Math.round(alpha * shape * ramp * map);
             if (a <= 0) continue;
             const i = (y * w + x) * 4;
@@ -1329,9 +1352,17 @@ class OverlayRenderer {
                 : (featherMode === 'custom' ? clamp(Math.round(Number(customFeatherPx) || 52), 28, 160) : 52));
         this.mapFeatherPx = featherPx;
         this.bezelMaskMode = maskModeNum === 1 ? 'dials' : (maskModeNum === 2 ? 'center' : (maskModeNum === 3 ? 'standby' : 'off'));
+        if (!this.cr) return;
         // Before 'ready' the service's capabilities (host_mask) are unknown: a host sent now would go
-        // out at hello without mask_mode and be replaced right after, so wait for 'ready'.
-        if (!this.cr || !this.ready) return;
+        // out at hello without mask_mode and be replaced right after, so wait for 'ready'. Dropping a host
+        // is still passed on, so the client does not replay a stale FullView host at the next hello.
+        if (!this.ready) {
+            if (!wantsHost && typeof this.cr.unhost === 'function') {
+                this.cr.unhost('map');
+                this.hostConfigKey = '';
+            }
+            return;
+        }
 
         const key = effectiveMode + '|' + maskModeNum + '|' + featherPx + '|' + (this.crHostMask ? '1' : '0');
         if (key === this.hostConfigKey) return;
@@ -2269,7 +2300,9 @@ class OverlayRenderer {
                     h: RIGHT_WIDGET_BASE.h,
                 };
                 const lRw = this._ensureOrLocal('right_widget', Object.assign({ target: 'panel', visible: true, z: 11 }, rwRect));
-                this._syncWingScrim(lRw.cv, rwRect, resolveWingScrimAlpha(s.rightWidgetScrim, fullviewMapLive));
+                // only once cluster-render reports the map hosted: before that the stock KOMBI shows there
+                const wingMapLive = fullviewMapLive && (!this.cr || this.hostingState === 'live');
+                this._syncWingScrim(lRw.cv, rwRect, resolveWingScrimAlpha(s.rightWidgetScrim, wingMapLive));
                 if (rightWidgetPage === 'charging') {
                     const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
                     const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
@@ -2821,7 +2854,8 @@ class OverlayRenderer {
      */
     _drawMarqueeTitle(cv, tInfo, centerX, baselineY, maxW) {
         if (!tInfo || !tInfo.text) return;
-        if (!tInfo.scrolling) {
+        // a title that fits; an over-long one resting between marquee passes still goes through the clipped strip
+        if (!tInfo.scrolling && !tInfo.resting) {
             drawTextBoldShadow(cv, tInfo.text, centerX, baselineY, tInfo.size, COL.white, { font: 'bold', align: 'center' });
             return;
         }
@@ -2901,9 +2935,22 @@ class OverlayRenderer {
             : '';
         if (sig === this._wingScrimSig) return;
         this._wingScrimSig = sig;
-        this._wingScrim = sig
-            ? { sig, buf: buildWingScrim(cv.w, cv.h, rwRect.x, rwRect.y, alpha, this.mapFeatherPx || 52, host) }
-            : null;
+        if (!sig) {
+            this._wingScrim = null;
+        } else {
+            // keep built panels: a map that drops out and comes back (waze status, hosting state) reuses its buffer
+            if (!this._wingScrimCache) this._wingScrimCache = [];
+            let hit = null;
+            for (let i = 0; i < this._wingScrimCache.length; i++) {
+                if (this._wingScrimCache[i].sig === sig) hit = this._wingScrimCache[i];
+            }
+            if (!hit) {
+                hit = { sig, buf: buildWingScrim(cv.w, cv.h, rwRect.x, rwRect.y, alpha, this.mapFeatherPx || 52, host) };
+                this._wingScrimCache.push(hit);
+                if (this._wingScrimCache.length > 2) this._wingScrimCache.shift();
+            }
+            this._wingScrim = hit;
+        }
         this.lastRightWidgetKey = '';
     }
 
@@ -3015,8 +3062,9 @@ class OverlayRenderer {
             drawMediaTxt(cv, remLabel, barX1, 412, showAlbum ? 20 : 21, media.playing === false ? COL.amber : '#e4eaf2', { font: 'label', align: 'right' });
 
             const playBarRgba = isIce ? [255, 118, 28, 255] : [69, 214, 255, 255];
-            fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack);
-            fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
+            const overScrim = Boolean(this._wingScrim);
+            fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack, overScrim);
+            fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba, overScrim);
         } else {
             const liveTag = media.playing === false ? tr('PAUSED') : (mediaSourceLabel(media.source) || tr('LIVE AUDIO'));
             drawMediaTxt(cv, liveTag, barX1, 416, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
@@ -3210,10 +3258,12 @@ class OverlayRenderer {
         const yRegFill = yRegTop + Math.round(regenFrac * (yRegBot - yRegTop));
 
         const d = cv.d;
+        const overScrim = Boolean(this._wingScrim);
         const setPx = (px, py, r, g, b, a) => {
             if (px < 0 || px >= cv.w || py < 0 || py >= cv.h) return;
             const o = (py * cv.w + px) * 4;
-            d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a;
+            if (overScrim) putPixelOver(d, o, r, g, b, a);
+            else { d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = a; }
         };
 
         for (let py = yTop; py <= yBot; py++) {

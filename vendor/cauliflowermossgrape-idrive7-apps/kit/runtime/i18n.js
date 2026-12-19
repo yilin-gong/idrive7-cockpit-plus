@@ -106,7 +106,7 @@ function setLanguageEnum(table) { languageEnum = table && typeof table === 'obje
 function getLanguageEnum() { return languageEnum; }
 
 // What the app knows about the head unit's language, for the diagnostics page.
-const languageInfo = { source: '', raw: undefined, rawType: '', kind: '', at: 0 };
+const languageInfo = { source: '', raw: undefined, rawType: '', kind: '', at: 0, hmiRaw: undefined, hmiRawType: '', hmiKind: '', weak: false };
 function noteLanguageSource(source, raw, kind) {
     languageInfo.source = String(source || '');
     languageInfo.raw = raw;
@@ -114,6 +114,15 @@ function noteLanguageSource(source, raw, kind) {
     languageInfo.kind = kind || '';
     languageInfo.at = Date.now();
 }
+/** The last HMIContext.currentDisplayLanguage value, mapped or not (an UNMAPPED one is what DIAG must show). */
+function noteHmiLanguage(raw, kind) {
+    languageInfo.hmiRaw = raw;
+    languageInfo.hmiRawType = raw === null ? 'null' : typeof raw;
+    languageInfo.hmiKind = kind || '';
+}
+/** true while the system language rests only on a weak English guess (an SDK default field, no bundle marker). */
+function setSystemLanguageWeak(weak) { languageInfo.weak = Boolean(weak); }
+function isSystemLanguageWeak() { return languageInfo.weak; }
 function getLanguageInfo() {
     return Object.assign({ ui: language, system: systemLanguage }, languageInfo);
 }
@@ -214,4 +223,5 @@ function t(value) {
     return out;
 }
 module.exports = { t, plural, PLURAL_RULES, dict, getLanguage, setLanguage, normalizeLanguage, classifyLanguage, findLanguageEnum,
-    setLanguageEnum, getLanguageEnum, noteLanguageSource, getLanguageInfo, setSystemLanguage, getSystemLanguage };
+    setLanguageEnum, getLanguageEnum, noteLanguageSource, noteHmiLanguage, setSystemLanguageWeak, isSystemLanguageWeak,
+    getLanguageInfo, setSystemLanguage, getSystemLanguage };

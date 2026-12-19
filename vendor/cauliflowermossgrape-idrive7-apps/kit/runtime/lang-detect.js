@@ -62,18 +62,23 @@ function languageProbes(app, rhmi, screensIn) {
 }
 
 /**
- * The head unit's language at start: { lang, source, marker, probes }. A Chinese answer from any probe wins (no
- * build default is Chinese: the default bundle and the SDK fields say en); then the bundle marker; then any other
- * English answer, which is weak (marker false). LANG / LC_ALL count only when they say Chinese.
+ * The head unit's language at start: { lang, source, marker, probes }. A Chinese answer from an SDK/HMI probe wins
+ * (no build default is Chinese: the default bundle and the SDK fields say en); then the bundle marker; then a
+ * Chinese process environment; then any other English answer, which is weak (marker false). The environment
+ * (LANG, LC_ALL, HMI_LANGUAGE, BMW_LANGUAGE) never outranks the text file the HMI loaded, and LANG / LC_ALL
+ * count only when they say Chinese.
  */
 function detectSystemLanguageInfo(app, rhmi, screens) {
     const probes = languageProbes(app, rhmi, screens).map((p) => Object.assign(p, { lang: normalizeLanguage(p.raw) }));
-    const isEnv = (p) => p.src === 'env.LC_ALL' || p.src === 'env.LANG';
+    const isEnv = (p) => p.src.indexOf('env.') === 0;
+    const isLocaleEnv = (p) => p.src === 'env.LC_ALL' || p.src === 'env.LANG';
+    const isZh = (p) => p.lang === 'zh-CN' || p.lang === 'zh-TW';
     const pick = (fn) => { for (let i = 0; i < probes.length; i++) if (fn(probes[i])) return probes[i]; return null; };
-    const zh = pick((p) => p.lang === 'zh-CN' || p.lang === 'zh-TW');
+    const zh = pick((p) => isZh(p) && !isEnv(p));
     const marker = pick((p) => p.marker && p.lang);
-    const en = pick((p) => p.lang === 'en' && !isEnv(p));
-    const hit = zh || marker || en;
+    const zhEnv = pick((p) => isZh(p) && isEnv(p));
+    const en = pick((p) => p.lang === 'en' && !isLocaleEnv(p));
+    const hit = zh || marker || zhEnv || en;
     return { lang: hit ? hit.lang : null, source: hit ? hit.src : 'none', raw: hit ? hit.raw : undefined, marker: Boolean(hit && hit.marker), probes };
 }
 
