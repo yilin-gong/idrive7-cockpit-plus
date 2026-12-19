@@ -456,5 +456,10 @@
   "HOT": "偏熱",
   "WARM": "偏高",
   "COLD": "偏冷",
-  "HV": "高壓"
+  "HV": "高壓",
+  "IAT": "進氣",
+  "Language & App Load": "語言與運行負載",
+  "Right widget backdrop over the map": "右側組件地圖遮罩",
+  "Strong backdrop": "加強遮罩",
+  "Light backdrop (more map visible)": "輕度遮罩 (地圖更清晰)"
 }

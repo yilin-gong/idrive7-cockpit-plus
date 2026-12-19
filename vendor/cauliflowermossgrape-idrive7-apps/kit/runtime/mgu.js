@@ -25,7 +25,9 @@ const themes = require('./themes');
 const { Display } = require('./display');
 const { HmiText } = require('./hmi-text');
 const { listSheet } = require('./sheet');
-const { t: translate, getLanguage, setLanguage, setSystemLanguage, getSystemLanguage, normalizeLanguage } = require('./i18n');
+const { t: translate, getLanguage, setLanguage, setSystemLanguage, getSystemLanguage, normalizeLanguage, classifyLanguage,
+    findLanguageEnum, setLanguageEnum, getLanguageEnum, noteLanguageSource } = require('./i18n');
+const { detectSystemLanguageInfo: detectLanguageFromProbes } = require('./lang-detect');
 
 let RHMI_STRINGS = null;
 try { RHMI_STRINGS = JSON.parse(fs.readFileSync(path.join(__dirname, 'rhmi-strings.json'), 'utf8')); } catch (e) { RHMI_STRINGS = null; }
@@ -545,50 +547,27 @@ function widgetText(s) {
     return String(s).replace(/°/g, '').replace(/[^\x20-\x7e]/g, '');
 }
 
+function detectSystemLanguageInfo(app, rhmi) {
+    return detectLanguageFromProbes(app, rhmi, (SPEC && SPEC.screens) || []);
+}
+
 function detectSystemLanguage(app, rhmi) {
-    const probes = [];
-    try { if (app && typeof app.getLanguage === 'function') probes.push(app.getLanguage()); } catch (e) {}
-    try { if (app && typeof app.getSystemLanguage === 'function') probes.push(app.getSystemLanguage()); } catch (e) {}
-    if (app) {
-        probes.push(app.language, app.currentLanguage, app.hmiLanguage);
-        if (app.config) probes.push(app.config.language, app.config.hmiLanguage);
+    return detectSystemLanguageInfo(app, rhmi).lang;
+}
+
+// The interface config the kit's signals binding uses for HMIContext carries the CommonTypes.Language
+// enum on the unit; read it once if the HMI hands the language over as a number.
+let languageEnumTried = false;
+function loadLanguageEnum() {
+    if (languageEnumTried) return getLanguageEnum();
+    languageEnumTried = true;
+    try {
+        const table = findLanguageEnum(require('./signals').loadConfig('de.bmw.infotainment.hmi.hmicontext.HMIContext'));
+        if (table) setLanguageEnum(table);
+        return table;
+    } catch (e) {
+        return null;
     }
-    try { if (rhmi && typeof rhmi.getLanguage === 'function') probes.push(rhmi.getLanguage()); } catch (e) {}
-    if (rhmi) {
-        probes.push(rhmi.language, rhmi.currentLanguage);
-        let bundle = null;
-        try { if (typeof rhmi.getStringBundle === 'function') bundle = rhmi.getStringBundle(); } catch (e) {}
-        if (bundle) {
-            try { if (typeof bundle.getLanguage === 'function') probes.push(bundle.getLanguage()); } catch (e) {}
-            probes.push(bundle.language, bundle.currentLanguage);
-            try { if (typeof bundle.getString === 'function') probes.push(bundle.getString('SID_APP_LANG_DETECT')); } catch (e) {}
-            if (bundle.strings && bundle.strings.SID_APP_LANG_DETECT) probes.push(bundle.strings.SID_APP_LANG_DETECT);
-        }
-        const screens = (SPEC && SPEC.screens) || [];
-        for (let i = 0; i < screens.length; i++) {
-            try {
-                const c = typeof rhmi.getByName === 'function' ? rhmi.getByName(screens[i].name + '_TITLE') : null;
-                const sb = c && typeof c.getStringBundle === 'function' ? c.getStringBundle() : null;
-                if (sb) {
-                    if (typeof sb.getLanguage === 'function') probes.push(sb.getLanguage());
-                    probes.push(sb.language, sb.currentLanguage);
-                    if (typeof sb.getString === 'function') probes.push(sb.getString('SID_APP_LANG_DETECT'));
-                    if (sb.strings && sb.strings.SID_APP_LANG_DETECT) probes.push(sb.strings.SID_APP_LANG_DETECT);
-                }
-            } catch (e) {}
-        }
-    }
-    probes.push(process.env.HMI_LANGUAGE, process.env.BMW_LANGUAGE);
-    for (let i = 0; i < probes.length; i++) {
-        const norm = normalizeLanguage(probes[i]);
-        if (norm) return norm;
-    }
-    const envProbes = [process.env.LC_ALL, process.env.LANG];
-    for (let i = 0; i < envProbes.length; i++) {
-        const norm = normalizeLanguage(envProbes[i]);
-        if (norm === 'zh-CN' || norm === 'zh-TW') return norm;
-    }
-    return null;
 }
 
 /* ---------------- run ---------------- */
@@ -623,31 +602,53 @@ async function runInner(impl) {
     }
     await app.start();
     active();
-    const detectedLang = detectSystemLanguage(app, app.rhmiApplication);
+    const det = detectSystemLanguageInfo(app, app.rhmiApplication);
+    log.info('language probes: ' + (det.probes.length
+        ? det.probes.map((p) => p.src + '=' + JSON.stringify(p.raw) + '>' + (p.lang || '?')).join(', ')
+        : '(none answered)') + (app.rhmiApplication ? '' : ' [no RHMI application: background start]'));
+    const settings = new Settings(SPEC.settings);
+    const cached = normalizeLanguage(settings.values._lastDetectedLang);
+    let detectedLang = det.lang;
+    // A plain SDK/default field saying English is no evidence against a Chinese HMI seen before: keep that.
+    if (detectedLang === 'en' && !det.marker && (cached === 'zh-CN' || cached === 'zh-TW')) {
+        log.info('system language: weak en from ' + det.source + ', keeping the last HMI language ' + cached);
+        detectedLang = null;
+    }
     if (detectedLang) {
         setSystemLanguage(detectedLang);
-        log.info('detected system language: ' + detectedLang);
-    }
-    const settings = new Settings(SPEC.settings);
-    if (detectedLang) {
-        if (settings.values._lastDetectedLang !== detectedLang) {
+        noteLanguageSource('start: ' + det.source, det.raw, classifyLanguage(det.raw).kind);
+        log.info('detected system language: ' + detectedLang + ' (' + det.source + ')');
+        // Cache only real evidence (the bundle marker or a Chinese answer), and also on a fresh install: a later
+        // background-only start (no RHMI application, so no bundle to read) depends on it.
+        const strong = det.marker || detectedLang === 'zh-CN' || detectedLang === 'zh-TW';
+        if (strong && settings.values._lastDetectedLang !== detectedLang) {
             settings.values._lastDetectedLang = detectedLang;
-            if (fs.existsSync(settings.file)) {
-                try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }
-            }
+            try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }
         }
-    } else if (settings.values._lastDetectedLang) {
-        const cached = normalizeLanguage(settings.values._lastDetectedLang);
-        if (cached) {
-            setSystemLanguage(cached);
-            log.info('restored cached system language: ' + cached);
-        }
+    } else if (cached) {
+        setSystemLanguage(cached);
+        noteLanguageSource('cache', settings.values._lastDetectedLang, 'cache');
+        log.info('restored cached system language: ' + cached);
     }
     setLanguage(settings.get('uiLanguage') || 'auto');
     const sysLangHandlers = [];
+    const seenRaw = Object.create(null);
     const onSysLang = (raw) => {
-        const norm = normalizeLanguage(raw);
+        let info = classifyLanguage(raw);
+        if (!info.lang && info.kind === 'unmapped' && /^\s*\d+\s*$/.test(String(raw)) && loadLanguageEnum()) {
+            info = classifyLanguage(raw);
+        }
+        const norm = info.lang;
+        const rawKey = typeof raw + ':' + (typeof raw === 'object' ? JSON.stringify(raw) : String(raw));
+        if (!seenRaw[rawKey]) {
+            // each distinct value once, so one log settles how this head unit reports its language
+            seenRaw[rawKey] = true;
+            const line = 'HMI display language raw=' + (typeof raw === 'object' ? JSON.stringify(raw) : String(raw)) +
+                ' (' + typeof raw + ') -> ' + (norm ? norm + ' [' + info.kind + (info.name ? ' ' + info.name : '') + ']' : 'UNMAPPED');
+            if (norm) log.info(line); else log.warn(line);
+        }
         if (!norm) return;
+        noteLanguageSource('HMIContext', raw, info.kind);
         if (settings.values._lastDetectedLang !== norm) {
             settings.values._lastDetectedLang = norm;
             try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }

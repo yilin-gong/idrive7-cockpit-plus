@@ -408,6 +408,9 @@ function paginateTitle(cv, title, maxW, sizes, minSize, elapsedMs) {
  * fits cleanly inside `maxW` across `sizes` if possible; otherwise slides smoothly
  * from start -> end -> start with ease-in-out pauses at both ends.
  */
+const MARQUEE_EARLY_PASSES = 2;
+const MARQUEE_IDLE_MS = 20000;
+
 function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
     const szList = Array.isArray(sizes) && sizes.length ? sizes : [38, 35, 32];
     const minSz = minSize || szList[szList.length - 1] || 32;
@@ -433,7 +436,20 @@ function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
     const fwdMs = Math.max(900, Math.round((overflow / 75) * 1000));
     const backMs = Math.max(700, Math.round((overflow / 95) * 1000));
     const totalCycle = START_HOLD_MS + fwdMs + END_HOLD_MS + backMs;
-    const tIn = Math.max(0, typeof elapsedMs === 'number' && isFinite(elapsedMs) ? elapsedMs : 0) % totalCycle;
+    const elapsed = Math.max(0, typeof elapsedMs === 'number' && isFinite(elapsedMs) ? elapsedMs : 0);
+    // Scroll MARQUEE_EARLY_PASSES times after the title (or lyric line) changes, then once every
+    // MARQUEE_IDLE_MS: a ~15 Hz repaint for a whole track cost ~1 MB/s of the cluster upload budget
+    // and steady CPU next to CarPlay. While idle the title rests at its start and nothing repaints.
+    let tIn;
+    if (elapsed < MARQUEE_EARLY_PASSES * totalCycle) {
+        tIn = elapsed % totalCycle;
+    } else {
+        const tLate = (elapsed - MARQUEE_EARLY_PASSES * totalCycle) % (MARQUEE_IDLE_MS + totalCycle);
+        if (tLate < MARQUEE_IDLE_MS) {
+            return { text: clean, size: minSz, scrolling: false, offsetPx: 0, overflow, textW, resting: true };
+        }
+        tIn = tLate - MARQUEE_IDLE_MS;
+    }
 
     let rawOff = 0;
     if (tIn < START_HOLD_MS) {

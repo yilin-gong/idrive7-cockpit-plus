@@ -45,7 +45,11 @@ NS = uuid.UUID('6b1d3a52-8f0e-4c4b-9a77-0d0c4d4e5f10')
 
 LANGS = ['ar_AE', 'cs_CZ', 'da_DK', 'de_DE', 'el_GR', 'en_GB', 'en_US', 'es_ES', 'fi_FI', 'fr_FR', 'he_IL',
          'hu_HU', 'id_ID', 'it_IT', 'ja_JP', 'ko_KR', 'nb_NO', 'nl_NL', 'no_NO', 'pl_PL', 'pt_BR', 'pt_PT',
-         'ro_RO', 'ru_RU', 'sk_SK', 'sl_SI', 'sv_SE', 'th_TH', 'tr_TR', 'uk_UA', 'vi_VN', 'zh_CN', 'zh_TW']
+         'ro_RO', 'ru_RU', 'sk_SK', 'sl_SI', 'sv_SE', 'th_TH', 'tr_TR', 'uk_UA', 'vi_VN', 'zh_CN', 'zh_TW',
+         'zh_yue_Hans_CN', 'zh_yue_Hant_CN']
+# text files that get a Chinese table: Cantonese head units load the zh_yue_* files (oap-sdk text-file names)
+LANGS_CN = ('zh_CN', 'zh_yue_Hans_CN')
+LANGS_TW = ('zh_TW', 'zh_yue_Hant_CN')
 
 NATIVE = ['certmgr', 'codings', 'ecu', 'nare_logging', 'necemapaths', 'personalization',
           'smrf-native-cpp', 'someip', 'wscpp-client']
@@ -708,9 +712,9 @@ def build(app_id, language='en', omit_sdk=False):
     open(os.path.join(pr, 'uiDescriptions', 'ID7', 'application.xml'), 'w', encoding='utf-8', newline='\n').write(xml)
     json.dump(uidesc, open(os.path.join(pr, 'uiDescriptions', 'ID7', 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
     for lang in LANGS:
-        if lang == 'zh_CN' and strings_cn is not None:
+        if lang in LANGS_CN and strings_cn is not None:
             tbl_out = strings_cn
-        elif lang == 'zh_TW' and strings_tw is not None:
+        elif lang in LANGS_TW and strings_tw is not None:
             tbl_out = strings_tw
         else:
             tbl_out = strings_en
@@ -731,9 +735,9 @@ def build(app_id, language='en', omit_sdk=False):
     open(os.path.join(ir, 'uiDescription', 'application.xml'), 'w', encoding='utf-8', newline='\n').write(xml)
     json.dump(uidesc, open(os.path.join(ir, 'uiDescription', 'uiDescription.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
     for lang in LANGS:
-        if lang == 'zh_CN' and strings_cn is not None:
+        if lang in LANGS_CN and strings_cn is not None:
             tbl_out = strings_cn
-        elif lang == 'zh_TW' and strings_tw is not None:
+        elif lang in LANGS_TW and strings_tw is not None:
             tbl_out = strings_tw
         else:
             tbl_out = strings_en

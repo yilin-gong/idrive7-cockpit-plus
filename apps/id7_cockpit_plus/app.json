@@ -410,6 +410,7 @@
         "widgetMedia",
         "mediaBackdrop",
         "mediaShowAlbum",
+        "rightWidgetScrim",
         "widgetTrip",
         "widgetTpms",
         [
@@ -541,6 +542,11 @@
         ],
         [
           "tworow",
+          "DIAG_SYSTEM",
+          "Language & App Load"
+        ],
+        [
+          "tworow",
           "DIAG_RENDER",
           "Cluster & HUD Renderer"
         ],
@@ -665,6 +671,18 @@
       "label": "Media card show album line",
       "type": "bool",
       "default": false
+    },
+    {
+      "key": "rightWidgetScrim",
+      "label": "Right widget backdrop over the map",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto (FullView map only)"],
+        ["strong", "Strong backdrop"],
+        ["light", "Light backdrop (more map visible)"],
+        ["off", "Off"]
+      ]
     },
     {
       "key": "widgetTrip",

@@ -1058,6 +1058,137 @@ function formatLeadHeadwayParts(lead, units, mode) {
     return { primaryStr, primaryCol, secDistStr, deltaStr, deltaCol, distStr };
 }
 
+// ---- Right-wing scrim over the FullView map -------------------------------------------------------------
+// In fullview_dials the hosted map is fully opaque under the right widget (the bezel mask only fades the
+// outer dial ring), and the widget's colours were made for the black KOMBI face: on a busy or light map the
+// labels drop to about 1.5:1 contrast. A dark rounded panel painted into the widget's own canvas restores
+// about 7:1 (day) / 9.5:1 (night). It follows the map: it is weighted by the bezel mask's alpha, so the stock
+// KOMBI graphics that already show through stay untouched, and it ramps in over the left edge so there is no
+// seam where the map continues past the widget.
+const WING_SCRIM_RGB = [6, 11, 19];
+const WING_SCRIM_LEVELS = { auto: 215, strong: 235, light: 180, off: 0 };
+const WING_SCRIM_CENTER = { x: 213, y: 262 };   // canvas coords (world 1457,350 at the default rect)
+const WING_SCRIM_RADII = { x: 250, y: 236 };
+const WING_SCRIM_LEFT_RAMP = 22;
+
+function clampUnit(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+function smoothUnit(e0, e1, x) { const t = clampUnit((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); }
+function sminMask(a, b, k) {
+    const h = clampUnit(0.5 + 0.5 * (b - a) / k);
+    return (b * (1 - h) + a * h) - k * h * (1 - h);
+}
+
+/**
+ * The hosted map's alpha at world (wx, wy) under mask_mode 1 (dials), as the shader that native/fullview-patch.js
+ * puts into cluster-render computes it for a dark picture (luma 0). host: the hosted rect {x, y, w, h}.
+ */
+function fullviewMapAlphaAt(wx, wy, featherPx, host) {
+    if (wx < host.x || wx >= host.x + host.w || wy < host.y || wy >= host.y + host.h) return 0;
+    const ax = Math.abs(wx - 960);
+    const fPx = Math.min(160, Math.max(28, featherPx > 1 ? featherPx : 52));
+    if (ax < 620 - fPx * 1.4 && wy > 112 + fPx * 1.2 && wy < 598 - fPx) return 1;
+    let halfW;
+    let invSec;
+    if (wy <= 360) {
+        const u = Math.min(1.4, Math.max(0, (360 - wy) / 237));
+        halfW = 808 + u * (-42.11 + u * (-230.84 + u * (172.68 - 157.64 * u)));
+        invSec = Math.min(1, Math.max(0.25, 0.9935 + u * (-0.4654 - 0.1617 * u)));
+    } else {
+        const v = Math.min(1.4, Math.max(0, (wy - 360) / 239));
+        halfW = 808 + v * (-30.44 + v * (-144.06 + 18.44 * v));
+        invSec = Math.min(1, Math.max(0.6, 1.0045 + v * (-0.3488 + 0.0061 * v)));
+    }
+    const sdSide = (ax - halfW) * invSec;
+    const tTop = Math.min(1.4, ax / 560);
+    const sdTop = (86 + 26 * tTop * tTop) - wy;
+    const tBot = Math.min(1, ax / 560);
+    const sdBot = wy - (606 - 8 * tBot * tBot);
+    const fTop = Math.min(92, Math.max(24, fPx * 0.85));
+    const fBot = Math.min(64, Math.max(28, fPx * 0.85));
+    let nd = -sminMask(-(sdSide / fPx), -(sdTop / fTop), 0.45);
+    nd = -sminMask(-nd, -(sdBot / fBot), 0.45);
+    const m = 1 - smoothUnit(-1, 0, nd);
+    return m <= 0.002 ? 0 : m;
+}
+
+/** RGBA (straight alpha) scrim for the w x h right-widget canvas placed at world (ox, oy). */
+function buildWingScrim(w, h, ox, oy, alpha, featherPx, host) {
+    const buf = Buffer.alloc(w * h * 4);
+    const cx = WING_SCRIM_CENTER.x, cy = WING_SCRIM_CENTER.y;
+    const rx = WING_SCRIM_RADII.x, ry = WING_SCRIM_RADII.y;
+    for (let y = 0; y < h; y++) {
+        const qy = (y + 0.5 - cy) / ry;
+        const qy4 = qy * qy * qy * qy;
+        for (let x = 0; x < w; x++) {
+            const qx = (x + 0.5 - cx) / rx;
+            const sq = Math.sqrt(Math.sqrt(qx * qx * qx * qx + qy4));
+            if (sq >= 1.06) continue;
+            const shape = 1 - smoothUnit(0.88, 1.06, sq);
+            const ramp = clampUnit((x + 0.5) / WING_SCRIM_LEFT_RAMP);
+            const map = fullviewMapAlphaAt(ox + x + 0.5, oy + y + 0.5, featherPx, host);
+            const a = Math.round(alpha * shape * ramp * map);
+            if (a <= 0) continue;
+            const i = (y * w + x) * 4;
+            buf[i] = WING_SCRIM_RGB[0];
+            buf[i + 1] = WING_SCRIM_RGB[1];
+            buf[i + 2] = WING_SCRIM_RGB[2];
+            buf[i + 3] = a;
+        }
+    }
+    return buf;
+}
+
+/** src drawn over dst (both straight-alpha RGBA of the same size), into a new Buffer. */
+function compositeOverBuffers(src, dst) {
+    const out = Buffer.allocUnsafe(src.length);
+    for (let i = 0; i < src.length; i += 4) {
+        const sa = src[i + 3] / 255;
+        const da = dst[i + 3] / 255;
+        const oa = sa + da * (1 - sa);
+        if (oa <= 0) { out[i] = out[i + 1] = out[i + 2] = out[i + 3] = 0; continue; }
+        const k = da * (1 - sa);
+        out[i] = Math.round((src[i] * sa + dst[i] * k) / oa);
+        out[i + 1] = Math.round((src[i + 1] * sa + dst[i + 1] * k) / oa);
+        out[i + 2] = Math.round((src[i + 2] * sa + dst[i + 2] * k) / oa);
+        out[i + 3] = Math.round(oa * 255);
+    }
+    return out;
+}
+
+function resolveWingScrimAlpha(setting, fullviewMapLive) {
+    if (!fullviewMapLive) return 0;
+    const v = Object.prototype.hasOwnProperty.call(WING_SCRIM_LEVELS, setting) ? WING_SCRIM_LEVELS[setting] : WING_SCRIM_LEVELS.auto;
+    return v;
+}
+
+// Charging time left: "1h 42m remaining", "剩余 1小时42分", "剩餘 1小時42分". remainText (signals.js) stays the English
+// short form for the iDrive diagnostics.
+function formatChargeRemaining(remainMin, remainText) {
+    const lang = getLanguage();
+    const zh = lang === 'zh-CN' || lang === 'zh-TW';
+    if (!zh) return remainText + ' ' + tr('remaining');
+    if (typeof remainMin !== 'number' || !isFinite(remainMin) || remainMin <= 0) return tr('remaining') + ' ' + remainText;
+    const total = Math.round(remainMin);
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    const hourWord = lang === 'zh-TW' ? '\u5c0f\u6642' : '\u5c0f\u65f6';
+    return tr('remaining') + ' ' + (h > 0 ? h + hourWord : '') + (m > 0 || h === 0 ? m + '\u5206' : '');
+}
+
+// Media source names for the right widget. An explicit table, not tr(): phrase lookup would turn
+// "Android Auto" into "Android 自动". Brand names stay as they are.
+const MEDIA_SOURCE_LABELS = {
+    'zh-CN': { Bluetooth: '\u84dd\u7259', Music: '\u97f3\u4e50', Online: '\u5728\u7ebf\u97f3\u4e50', HMI: '\u5a92\u4f53', Media: '\u5a92\u4f53' },
+    'zh-TW': { Bluetooth: '\u85cd\u7259', Music: '\u97f3\u6a02', Online: '\u7dda\u4e0a\u97f3\u6a02', HMI: '\u5a92\u9ad4', Media: '\u5a92\u9ad4' },
+};
+function mediaSourceLabel(src) {
+    const s = String(src || '');
+    if (!s) return '';
+    const table = MEDIA_SOURCE_LABELS[getLanguage()];
+    if (table && Object.prototype.hasOwnProperty.call(table, s)) return table[s];
+    return s === 'HMI' ? 'Media' : s;
+}
+
 class OverlayRenderer {
     constructor(opts) {
         const o = opts || {};
@@ -1072,6 +1203,9 @@ class OverlayRenderer {
         this.nativeMapZoomPct = 140;
         this._writtenNativeZoom = null;
         this.mediaMarqueeActive = false;
+        this.onReady = null;
+        this._wingScrim = null;      // { sig, buf } while the right widget sits over the live FullView map
+        this._wingScrimSig = '';
         this._marqueeCv = null;
         this.ClusterRenderCtor = o.ClusterRender || ClusterRender;
         this.layoutStore = new LayoutStore(o.layoutPath);
@@ -1195,7 +1329,9 @@ class OverlayRenderer {
                 : (featherMode === 'custom' ? clamp(Math.round(Number(customFeatherPx) || 52), 28, 160) : 52));
         this.mapFeatherPx = featherPx;
         this.bezelMaskMode = maskModeNum === 1 ? 'dials' : (maskModeNum === 2 ? 'center' : (maskModeNum === 3 ? 'standby' : 'off'));
-        if (!this.cr) return;
+        // Before 'ready' the service's capabilities (host_mask) are unknown: a host sent now would go
+        // out at hello without mask_mode and be replaced right after, so wait for 'ready'.
+        if (!this.cr || !this.ready) return;
 
         const key = effectiveMode + '|' + maskModeNum + '|' + featherPx + '|' + (this.crHostMask ? '1' : '0');
         if (key === this.hostConfigKey) return;
@@ -1362,11 +1498,16 @@ class OverlayRenderer {
                 this._dropSpeedGpu();
             }
             this.hostConfigKey = '';
-            const keys = Object.keys(this.layers);
-            for (let i = 0; i < keys.length; i++) {
-                this.layers[keys[i]].prevBuf = null;
-            }
+            // No prevBuf reset: the client keeps each image and sends it whole at every hello
+            // (cluster_render_client.js connect), so a reset only uploaded the first frame twice.
             this.log.info('cluster-render ready (panelSlot=' + this.slotStatus.panelSlot + ', canPanel=' + this.canUsePanel() + ', hostLayers=' + this.crHostLayers + ', hostMask=' + this.crHostMask + ', texts=' + this.crTexts + ')');
+            // The first real frame goes as soon as the service is ready, outside the client's event loop.
+            if (typeof this.onReady === 'function') {
+                const fn = this.onReady;
+                setImmediate(() => {
+                    try { fn(); } catch (e) { this.log.warn('ready tick: ' + (e && e.message || e)); }
+                });
+            }
         });
         cr.on('hosting', (target, ev) => {
             if (target !== 'map') return;
@@ -2128,6 +2269,7 @@ class OverlayRenderer {
                     h: RIGHT_WIDGET_BASE.h,
                 };
                 const lRw = this._ensureOrLocal('right_widget', Object.assign({ target: 'panel', visible: true, z: 11 }, rwRect));
+                this._syncWingScrim(lRw.cv, rwRect, resolveWingScrimAlpha(s.rightWidgetScrim, fullviewMapLive));
                 if (rightWidgetPage === 'charging') {
                     const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
                     const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
@@ -2590,7 +2732,7 @@ class OverlayRenderer {
         cv.clear(COL.clear);
         const pct = clamp(Math.round(soc), 0, 100);
         const col = pct <= 10 ? COL.red : (pct <= 20 ? COL.amber : COL.white);
-        drawTextOutline(cv, 'SOC', 46, 20, 13, COL.tagBlue, { font: 'bold', align: 'center' });
+        drawTextOutline(cv, tr('SOC'), 46, 20, 13, COL.tagBlue, { font: 'bold', align: 'center' });
         drawTextOutline(cv, pct + '%', 46, 47, 29, col, { font: 'num', align: 'center' });
     }
 
@@ -2666,7 +2808,7 @@ class OverlayRenderer {
     _paintCornerRight(cv, t, units, mode, thresholds) {
         cv.clear(COL.clear);
         const m = formatCornerRightMetric(t, units, mode, thresholds);
-        drawTextOutline(cv, m.tag, cv.w - 4, 21, 16, COL.tagGray, { font: 'bold', align: 'right' });
+        drawTextOutline(cv, tr(m.tag), cv.w - 4, 21, 16, COL.tagGray, { font: 'bold', align: 'right' });
         drawTextOutline(cv, m.valText, cv.w - 4, 55, 28, m.col, { font: 'num', align: 'right' });
     }
 
@@ -2751,8 +2893,30 @@ class OverlayRenderer {
         }
     }
 
+    /** Keep the right widget's map scrim in step with the map, the feather and the widget rect; repaint on change. */
+    _syncWingScrim(cv, rwRect, alpha) {
+        const host = this._fullviewHostRect();
+        const sig = alpha > 0
+            ? [alpha, this.mapFeatherPx || 52, rwRect.x, rwRect.y, cv.w, cv.h, host.x, host.y, host.w, host.h].join(',')
+            : '';
+        if (sig === this._wingScrimSig) return;
+        this._wingScrimSig = sig;
+        this._wingScrim = sig
+            ? { sig, buf: buildWingScrim(cv.w, cv.h, rwRect.x, rwRect.y, alpha, this.mapFeatherPx || 52, host) }
+            : null;
+        this.lastRightWidgetKey = '';
+    }
+
+    _clearRightCanvas(cv) {
+        if (this._wingScrim && this._wingScrim.buf.length === cv.d.length) {
+            this._wingScrim.buf.copy(cv.d);
+        } else {
+            cv.clear(COL.clear);
+        }
+    }
+
     _paintRightMedia(cv, media, titleInfoPre, ox, oy, showBackdropOpt, opts) {
-        cv.clear(COL.clear);
+        this._clearRightCanvas(cv);
         const o = opts || {};
         const showBackdrop = showBackdropOpt !== false;
         const isIce = Boolean(o.isIce);
@@ -2772,7 +2936,7 @@ class OverlayRenderer {
                 const coverRevKey = (media.coverRev !== undefined && media.coverRev !== null) ? String(media.coverRev) : '';
                 const coverSig = coverId + '|' + coverRevKey + '|' + coverSide + '|' +
                     cv.w + 'x' + cv.h + '|' + (typeof ox === 'number' ? ox : 1244) + ',' +
-                    (typeof oy === 'number' ? oy : 88) + ',' + fgCx;
+                    (typeof oy === 'number' ? oy : 88) + ',' + fgCx + '|' + (this._wingScrim ? this._wingScrim.sig : '');
                 let bgBuf = null;
                 if (this._backdropCache && this._backdropCache.sig === coverSig &&
                     this._backdropCache.coverRef === cover.d &&
@@ -2785,6 +2949,10 @@ class OverlayRenderer {
                         vx: fgCx,
                         vy: 274,
                     });
+                    if (bgBuf && bgBuf.length === cv.d.length && this._wingScrim && this._wingScrim.buf.length === bgBuf.length) {
+                        // once per cover: the album backdrop over the map scrim, so repaints stay a plain copy
+                        bgBuf = compositeOverBuffers(bgBuf, this._wingScrim.buf);
+                    }
                     if (bgBuf && bgBuf.length === cv.d.length) {
                         this._backdropCache = { sig: coverSig, coverRef: cover.d, buf: bgBuf };
                     }
@@ -2820,7 +2988,7 @@ class OverlayRenderer {
             this._drawMarqueeTitle(cv, tInfo, fgCx, showAlbum ? 316 : 324, showAlbum ? 390 : 392);
         }
 
-        const subRaw = media.artist || media.source || '';
+        const subRaw = media.artist || mediaSourceLabel(media.source);
         if (subRaw) {
             const aFit = fitTextLine(cv, subRaw, showAlbum ? 384 : 388, showAlbum ? [25, 23, 21] : [30, 27, 24], 'label');
             drawMediaTxt(cv, aFit.text, fgCx, showAlbum ? 350 : 366, aFit.size, '#dde3ec', { font: 'label', align: 'center' });
@@ -2850,7 +3018,7 @@ class OverlayRenderer {
             fillSlantBar(cv, barX0, barY, barW, barH, barW, COL.progTrack);
             fillSlantBar(cv, barX0, barY, barW, barH, fillW, media.playing === false ? [255, 179, 71, 255] : playBarRgba);
         } else {
-            const liveTag = media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'));
+            const liveTag = media.playing === false ? tr('PAUSED') : (mediaSourceLabel(media.source) || tr('LIVE AUDIO'));
             drawMediaTxt(cv, liveTag, barX1, 416, 20, media.playing === false ? COL.amber : COL.mediaTime, { font: 'label', align: 'right' });
         }
     }
@@ -2929,7 +3097,7 @@ class OverlayRenderer {
      * Right-Wing Curved BMW Boomerang Efficiency Widget (chyiz-aligned + BEV/PHEV/ICE adaptive):
      */
     _paintRightTrip(cv, t, hero, profile, units, eff) {
-        cv.clear(COL.clear);
+        this._clearRightCanvas(cv);
         const tel = t || {};
         const leftX = 26;
         const botLeft = 30;
@@ -3273,7 +3441,7 @@ class OverlayRenderer {
      *     or large hero metric + warning banner + context vitals (Gearbox / 12V alerts).
      */
     _paintRightTpmsAlerts(cv, t, alertObj, units, opts) {
-        cv.clear(COL.clear);
+        this._clearRightCanvas(cv);
         const o = opts || {};
         const tel = t || {};
         const profile = o.profile || null;
@@ -3520,7 +3688,7 @@ class OverlayRenderer {
      *     world `y <= 490`, leaving 60px clearance above BMW's stock `19 mi  21 mi` range text at `world y = 550`).
      */
     _paintRightCharging(cv, chg, t, units) {
-        cv.clear(COL.clear);
+        this._clearRightCanvas(cv);
         const c = chg || {};
         const midX = 206;
         const leftX = 52;
@@ -3552,9 +3720,7 @@ class OverlayRenderer {
         }
 
         const finStr = c.finishTimeText || '--:--';
-        const remLabel = c.remainText
-            ? (getLanguage() === 'zh-CN' ? ('\u5269\u4f59 ' + c.remainText) : (c.remainText + ' ' + tr('remaining')))
-            : tr('Plugged in');
+        const remLabel = c.remainText ? formatChargeRemaining(c.remainMin, c.remainText) : tr('Plugged in');
 
         if (!cards.length) {
             drawTextBoldShadow(cv, tr('EST. FINISH'), midX, 178, 20, COL.tagGray, { font: 'bold', align: 'center' });
@@ -3627,7 +3793,7 @@ class OverlayRenderer {
         // Always use one uniform, non-jumping layout below hud_road (py >= 38) and strictly left of hud_headway
         // (local x <= 144 < 148 on Rows 1-2; Row 3 sits cleanly below hud_headway at py=82..97).
         const baselines = [56, 72, 95];
-        const socStr = (typeof t.soc === 'number' && isFinite(t.soc)) ? ('SOC ' + Math.round(t.soc) + '%') : 'SOC --%';
+        const socStr = tr('SOC') + ' ' + ((typeof t.soc === 'number' && isFinite(t.soc)) ? (Math.round(t.soc) + '%') : '--%');
         const socCol = (typeof t.soc === 'number' && t.soc <= 10) ? COL.red : ((typeof t.soc === 'number' && t.soc <= 20) ? COL.amber : COL.white);
         const oilStr = tr('OIL') + ' ' + formatTemp(t.oilTempC, units).text;
         const coolStr = tr('CL') + ' ' + formatTemp(t.coolantTempC, units).text;
@@ -3841,7 +4007,7 @@ class OverlayRenderer {
             const m = formatCornerRightMetric(t, units, cornerRightMode);
             const valX = cv.w - 6;
             const valW = drawTextOutline(cv, m.valText, valX, 60, 28, m.col, { font: 'num', align: 'right' });
-            drawTextOutline(cv, m.tag, valX - valW - 6, 58, 18, COL.tagGray, { font: 'bold', align: 'right' });
+            drawTextOutline(cv, tr(m.tag), valX - valW - 6, 58, 18, COL.tagGray, { font: 'bold', align: 'right' });
         }
     }
 
@@ -4301,6 +4467,11 @@ function formatEfficiencyStatus(t, eff, profile, units) {
 
 module.exports = {
     OverlayRenderer,
+    fullviewMapAlphaAt,
+    buildWingScrim,
+    resolveWingScrimAlpha,
+    formatChargeRemaining,
+    mediaSourceLabel,
     inspectClusterSlotConfig,
     changes,
     resolveCornerRightMode,

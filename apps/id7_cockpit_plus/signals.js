@@ -1569,6 +1569,9 @@ function computeIceBatteryCharge(raw, state, nowMs) {
     return clear();
 }
 
+// demo 'auto' on a head unit: how long to wait for the first real signal before showing demo data
+const DEMO_AUTO_GRACE_MS = 20000;
+
 class DemoGenerator {
     constructor() {
         this.t0 = Date.now();
@@ -1952,6 +1955,7 @@ class SignalHub {
     }
 
     start() {
+        this.startedAt = Date.now();
         const cfg = (this.ctx.spec && this.ctx.spec.config) || {};
         const S = cfg.scaling || {};
         const sc = (k, raw) => {
@@ -3539,8 +3543,17 @@ class SignalHub {
         const mode = (this.ctx.settings && this.ctx.settings.get('demo')) || 'auto';
         if (mode === 'phev' || mode === 'ice') return true;
         if (mode === 'off') return false;
-        // 'auto': stay demo until real car SOME/IP or UDS telemetry arrives
-        return this.lastRealSignalT === 0 && !this.ipc.active;
+        // 'auto': demo only off the car. Once real SOME/IP, UDS or IPC telemetry has arrived it is never demo.
+        if (this.lastRealSignalT !== 0 || this.ipc.active) return false;
+        // On a head unit (the SOME/IP binding is present) the first signals take a moment at boot: show
+        // '--' placeholders meanwhile instead of fake demo values, and fall back to demo only if nothing
+        // real arrives within DEMO_AUTO_GRACE_MS (a bench head unit with no car behind it).
+        const sig = this.ctx.signals;
+        if (sig && typeof sig.hasNative === 'function' && sig.hasNative()) {
+            const since = typeof this.startedAt === 'number' ? Date.now() - this.startedAt : 0;
+            return since >= DEMO_AUTO_GRACE_MS;
+        }
+        return true;
     }
 
     detectedUnits() {

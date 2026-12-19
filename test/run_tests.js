@@ -2215,7 +2215,7 @@ function inBox(x, y, box) {
                 charging: cState,
             },
         };
-        r.render(chgModel, { enabled: true }, 20100);
+        r.render(chgModel, { enabled: true, rightWidgetScrim: 'off' }, 20100);
         const rwCv = r.layers.right_widget.cv;
         let heroClockPixels = 0;
         let lowerGridPixels = 0;
@@ -2547,7 +2547,7 @@ function inBox(x, y, box) {
 
         // Verify normal 4-wheel TPMS widget + alert auto-switch + BC dismiss (even when bcStep starts at 1!)
         const r = new OverlayRenderer({ allowPanel: true });
-        const settingsObj = { enabled: true, widgetMedia: true, widgetTrip: true, widgetTpms: true };
+        const settingsObj = { enabled: true, widgetMedia: true, widgetTrip: true, widgetTpms: true, rightWidgetScrim: 'off' };
         const m = {
             units: unitsMod.US_PRESET,
             profile: { vehicleType: 'phev', engineOn: false, mode: 'ev_drive', isEv: true, isCold: false, coldCeilingRpm: null, alert: null },
@@ -3784,7 +3784,7 @@ function inBox(x, y, box) {
             return { w: 176, h: 176, id, d: buf };
         };
         const rBg = new OverlayRenderer({ allowPanel: true });
-        const bgCfg = { enabled: true, mapHostMode: 'fullview_dials', rightWidget: true, widgetMedia: true, widgetTrip: false, widgetTpms: false };
+        const bgCfg = { enabled: true, mapHostMode: 'fullview_dials', rightWidget: true, widgetMedia: true, widgetTrip: false, widgetTpms: false, rightWidgetScrim: 'off' };
         const cov1 = makeSolidCover('blue-cover', 20, 80, 240);
         const cov2 = makeSolidCover('red-cover', 245, 70, 20);
         const makeMediaModel = (title, artist, cov, rev) => ({
@@ -4615,8 +4615,41 @@ function inBox(x, y, box) {
 
         // Ensure mgu.js checks screen _TITLE StringBundle & ignores POSIX LANG=en_US.UTF-8 false-positive
         const mguSrc = fs.readFileSync(path.join(KIT_RT, 'mgu.js'), 'utf8');
-        assert.ok(mguSrc.includes("'_TITLE'") && mguSrc.includes('SID_APP_LANG_DETECT'), 'mgu.js must probe screen _TITLE StringBundle');
-        assert.ok(mguSrc.includes('_lastDetectedLang') && mguSrc.includes("norm === 'zh-CN' || norm === 'zh-TW'"), 'mgu.js must persist _lastDetectedLang and not let LANG=en overwrite car language');
+        const detectSrc = fs.readFileSync(path.join(KIT_RT, 'lang-detect.js'), 'utf8');
+        assert.ok(detectSrc.includes("'_TITLE'") && detectSrc.includes('SID_APP_LANG_DETECT'), 'lang-detect.js must probe screen _TITLE StringBundle');
+        assert.ok(mguSrc.includes('_lastDetectedLang'), 'mgu.js must persist _lastDetectedLang');
+        // Detection priority (kit/runtime/lang-detect.js): a Chinese answer from any probe beats the SDK's English
+        // default fields, and LANG=en_US never decides the language on its own.
+        const langDetect = require(path.join(KIT_RT, 'lang-detect'));
+        const savedLang = process.env.LANG;
+        const savedLcAll = process.env.LC_ALL;
+        try {
+            process.env.LANG = 'en_US.UTF-8';
+            delete process.env.LC_ALL;
+            const screens = [{ name: 'MAIN' }];
+            const zhBundle = { getStringBundle: () => ({ getString: (k) => (k === 'SID_APP_LANG_DETECT' ? 'zh-CN' : '') }), getLanguage: () => 'en_GB' };
+            const det1 = langDetect.detectSystemLanguageInfo({ language: 'en_GB' }, zhBundle, screens);
+            assert.strictEqual(det1.lang, 'zh-CN');
+            assert.strictEqual(det1.marker, true);
+            const det2 = langDetect.detectSystemLanguageInfo({ language: 'en_GB' }, null, screens);
+            assert.strictEqual(det2.lang, 'en');
+            assert.strictEqual(det2.marker, false, 'an SDK default field is weak evidence');
+            assert.strictEqual(langDetect.detectSystemLanguageInfo({}, null, screens).lang, null, 'LANG=en_US alone must not resolve a language');
+            process.env.LANG = 'zh_CN.UTF-8';
+            assert.strictEqual(langDetect.detectSystemLanguageInfo({}, null, screens).lang, 'zh-CN');
+        } finally {
+            if (savedLang === undefined) delete process.env.LANG; else process.env.LANG = savedLang;
+            if (savedLcAll !== undefined) process.env.LC_ALL = savedLcAll;
+        }
+        // Wider HMI spellings: SDK text-file names, Cantonese, numbers through an enum table
+        assert.strictEqual(i18n.normalizeLanguage('zh_Hans_CN'), 'zh-CN');
+        assert.strictEqual(i18n.normalizeLanguage('zh_yue_Hans_CN'), 'zh-CN');
+        assert.strictEqual(i18n.normalizeLanguage('zh_yue_Hant_CN'), 'zh-TW');
+        assert.strictEqual(i18n.normalizeLanguage('ENGLISCH__US'), 'en');
+        assert.strictEqual(i18n.normalizeLanguage(7), null, 'a wire number needs the enum table');
+        const table = i18n.findLanguageEnum({ types: { Language: [{ name: 'DEUTSCH', value: 0 }, { name: 'CHINESISCH_SIMPLE', value: 7 }] } });
+        assert.deepStrictEqual(i18n.classifyLanguage(7, table), { lang: 'zh-CN', kind: 'enum-number', name: 'CHINESISCH_SIMPLE' });
+        assert.strictEqual(i18n.classifyLanguage('7', table).lang, 'zh-CN');
 
         const cn = JSON.parse(fs.readFileSync(path.join(KIT_RT, 'locales', 'zh-CN.json'), 'utf8'));
         const tw = JSON.parse(fs.readFileSync(path.join(KIT_RT, 'locales', 'zh-TW.json'), 'utf8'));
@@ -4943,6 +4976,173 @@ function inBox(x, y, box) {
         assert.strictEqual(dStop.fuelBarLPer100km, null, 'Stopped (---) transition must update curved bar immediately');
         rDamp.close();
         fs.rmSync(tmpEffD, { recursive: true, force: true });
+    });
+
+    /* 44. v0.9.30 FullView right-wing scrim: dark panel under the right widget only over the live map */
+    await test('v0.9.30 right-wing scrim over the FullView map (readability), off elsewhere', () => {
+        const ov = require(path.join(APP_DIR, 'overlay_renderer'));
+        const host = { x: 144, y: 76, w: 1632, h: 540 };
+        assert.strictEqual(ov.resolveWingScrimAlpha('auto', true), 215);
+        assert.strictEqual(ov.resolveWingScrimAlpha('strong', true), 235);
+        assert.strictEqual(ov.resolveWingScrimAlpha('light', true), 180);
+        assert.strictEqual(ov.resolveWingScrimAlpha('off', true), 0);
+        assert.strictEqual(ov.resolveWingScrimAlpha('auto', false), 0, 'no map under the widget: no scrim');
+        assert.strictEqual(ov.resolveWingScrimAlpha(undefined, true), 215);
+        // the JS mask port: opaque map under the widget's text, none outside the hosted rect
+        assert(ov.fullviewMapAlphaAt(1464, 300, 52, host) > 0.99);
+        assert.strictEqual(ov.fullviewMapAlphaAt(1800, 300, 52, host), 0);
+        const w = RIGHT_WIDGET_BASE.w, h = RIGHT_WIDGET_BASE.h;
+        const buf = ov.buildWingScrim(w, h, 1244, 88, 215, 52, host);
+        const aAt = (x, y) => buf[(y * w + x) * 4 + 3];
+        assert(aAt(213, 262) >= 210, 'scrim core behind the text, got ' + aAt(213, 262));
+        assert(aAt(0, 262) <= 10, 'no hard seam where the map continues left of the widget, got ' + aAt(0, 262));
+        assert(aAt(30, 262) > 150, 'left ramp reaches full strength quickly, got ' + aAt(30, 262));
+        // pixels where the KOMBI shows through (map alpha 0) stay untouched
+        let dimmedOverKombi = 0;
+        for (let y = 0; y < h; y += 2) {
+            for (let x = 0; x < w; x += 2) {
+                if (ov.fullviewMapAlphaAt(1244 + x + 0.5, 88 + y + 0.5, 52, host) === 0 && aAt(x, y) > 0) dimmedOverKombi++;
+            }
+        }
+        assert.strictEqual(dimmedOverKombi, 0, 'scrim must not dim stock KOMBI graphics outside the map');
+
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-scrim-'));
+        const mk = () => new OverlayRenderer({ allowPanel: true, wazeStatusPath: path.join(tmpD, 'w.json'), nativeZoomPath: path.join(tmpD, 'z') });
+        const model = {
+            units: unitsMod.METRIC_PRESET,
+            profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false, isCold: false, alert: null },
+            efficiency: { fuelLPer100km: 7.5 },
+            telemetry: { speedKmh: 50, rpm: 1600, stage: 'D', program: 'D', gear: 4,
+                media: { active: true, everActive: true, playing: true, title: 'Song', artist: 'Artist', trackSinceMs: 1000, bcStep: 0 } },
+        };
+        const cfg = { enabled: true, mapHostMode: 'fullview_dials', widgetMedia: true, widgetTrip: false, widgetTpms: false, mediaBackdrop: false };
+        const rOn = mk();
+        rOn.render(model, cfg, 1000);
+        const cvOn = rOn.layers.right_widget.cv;
+        assert(cvOn.d[(262 * cvOn.w + 60) * 4 + 3] >= 200, 'default FullView: scrim behind the media card');
+        const rOff = mk();
+        rOff.render(model, Object.assign({}, cfg, { rightWidgetScrim: 'off' }), 1000);
+        const cvOff = rOff.layers.right_widget.cv;
+        assert.strictEqual(cvOff.d[(262 * cvOff.w + 60) * 4 + 3], 0, "rightWidgetScrim 'off' keeps the old transparent background");
+        const rCenter = mk();
+        rCenter.render(model, Object.assign({}, cfg, { mapHostMode: 'center_panel' }), 1000);
+        const cvC = rCenter.layers.right_widget && rCenter.layers.right_widget.cv;
+        assert(!cvC || cvC.d[(262 * cvC.w + 60) * 4 + 3] === 0, 'center_panel has no map under the widget: no scrim');
+        // turning it off repaints at once
+        rOn.render(model, Object.assign({}, cfg, { rightWidgetScrim: 'off' }), 1100);
+        assert.strictEqual(rOn.layers.right_widget.cv.d[(262 * cvOn.w + 60) * 4 + 3], 0);
+        [rOn, rOff, rCenter].forEach((r) => r.close());
+        fs.rmSync(tmpD, { recursive: true, force: true });
+    });
+
+    /* 45. v0.9.30 Chinese labels for the corner tags, charge time left and media source */
+    await test('v0.9.30 zh labels: corner tags, charging time left, media source names', () => {
+        const i18nMod = require(path.join(KIT_RT, 'i18n'));
+        const ov = require(path.join(APP_DIR, 'overlay_renderer'));
+        const drawn = [];
+        const origText = Canvas.prototype.text;
+        Canvas.prototype.text = function (str) { drawn.push(String(str)); return origText.apply(this, arguments); };
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-zh-'));
+        try {
+            i18nMod.setLanguage('zh-CN');
+            assert.strictEqual(ov.formatChargeRemaining(102, '1h 42m'), '\u5269\u4f59 1\u5c0f\u65f642\u5206');
+            assert.strictEqual(ov.formatChargeRemaining(45, '45m'), '\u5269\u4f59 45\u5206');
+            assert.strictEqual(ov.formatChargeRemaining(120, '2h'), '\u5269\u4f59 2\u5c0f\u65f6');
+            assert.strictEqual(ov.mediaSourceLabel('Bluetooth'), '\u84dd\u7259');
+            assert.strictEqual(ov.mediaSourceLabel('Android Auto'), 'Android Auto', 'brand names stay, never "Android \u81ea\u52a8"');
+            assert.strictEqual(ov.mediaSourceLabel('HMI'), '\u5a92\u4f53');
+            const r = new OverlayRenderer({ allowPanel: true, wazeStatusPath: path.join(tmpD, 'w.json'), nativeZoomPath: path.join(tmpD, 'z') });
+            const model = {
+                units: unitsMod.METRIC_PRESET,
+                profile: { vehicleType: 'ice', engineOn: true, mode: 'gas_warm', isEv: false, isCold: false, alert: null },
+                efficiency: { fuelLPer100km: 7.5 },
+                telemetry: { speedKmh: 50, rpm: 1600, stage: 'D', program: 'D', gear: 4, gearboxOilC: 82, iatC: 25, oilTempC: 95, coolantC: 90 },
+            };
+            ['gbx', 'iat', 'batt', 'soc'].forEach((m, i) => {
+                r.render(model, { enabled: true, mapHostMode: 'center_panel', cornerRightDisplay: m }, 1000 + i * 100);
+            });
+            ['GBX', 'IAT', 'BAT', 'SOC'].forEach((tag) => {
+                assert(drawn.indexOf(tag) < 0, 'corner tag ' + tag + ' must be translated in zh-CN');
+            });
+            assert(drawn.indexOf('\u6ce2\u7bb1') >= 0 && drawn.indexOf('\u8fdb\u6c14') >= 0, 'zh corner tags drawn');
+            r.close();
+            i18nMod.setLanguage('en');
+            assert.strictEqual(ov.formatChargeRemaining(102, '1h 42m'), '1h 42m remaining');
+            assert.strictEqual(ov.mediaSourceLabel('Bluetooth'), 'Bluetooth');
+            assert.strictEqual(ov.mediaSourceLabel('HMI'), 'Media');
+        } finally {
+            Canvas.prototype.text = origText;
+            i18nMod.setLanguage('en');
+            fs.rmSync(tmpD, { recursive: true, force: true });
+        }
+    });
+
+    /* 46. v0.9.30 Long titles scroll in bursts, not for the whole track */
+    await test('v0.9.30 title marquee rests after two passes, then one pass every 20 s', () => {
+        const { computeTitleMarquee } = require(path.join(APP_DIR, 'media_tracker'));
+        const cv = new Canvas(536, 520);
+        const longTitle = 'An Extremely Long Song Title That Cannot Fit Inside The Right Widget Card At Any Size';
+        const first = computeTitleMarquee(cv, longTitle, 392, [38, 35, 32], 32, 1800);
+        assert.strictEqual(first.scrolling, true);
+        const overflow = first.overflow;
+        const cycle = 750 + Math.max(900, Math.round((overflow / 75) * 1000)) + 950 + Math.max(700, Math.round((overflow / 95) * 1000));
+        assert.strictEqual(computeTitleMarquee(cv, longTitle, 392, [38, 35, 32], 32, cycle + 1800).scrolling, true, 'second pass scrolls');
+        const rest = computeTitleMarquee(cv, longTitle, 392, [38, 35, 32], 32, 2 * cycle + 5000);
+        assert.strictEqual(rest.scrolling, false, 'rests after two passes');
+        assert.strictEqual(rest.offsetPx, 0);
+        assert.strictEqual(computeTitleMarquee(cv, longTitle, 392, [38, 35, 32], 32, 2 * cycle + 20000 + 1800).scrolling, true, 'one pass after the idle gap');
+    });
+
+    /* 47. v0.9.30 Startup: no demo values on a head unit at boot; first frame on cluster-render ready */
+    await test('v0.9.30 startup: demo auto waits for real signals on a head unit, host and first tick wait for ready', async () => {
+        const appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+        const values = { demo: 'auto', enabled: true };
+        const mkHub = (signals) => new SignalHub({
+            log: { info: () => {}, warn: () => {}, error: () => {} },
+            spec: appSpec,
+            settings: { values, get: (k) => values[k] },
+            signals,
+        }, { ipcDir: path.join(os.tmpdir(), 'nonexistent-ipc-' + process.pid), edriveWantedPath: path.join(os.tmpdir(), 'w-' + process.pid + '.json') });
+        const offCar = mkHub(null);
+        assert.strictEqual(offCar.isDemoActive(), true, 'off the car demo auto shows demo data');
+        const onCar = mkHub({ hasNative: () => true, watch: () => Promise.resolve({ available: false, shutdown: () => Promise.resolve() }) });
+        onCar.startedAt = Date.now();
+        assert.strictEqual(onCar.isDemoActive(), false, 'head unit at boot: placeholders, not demo values');
+        onCar.startedAt = Date.now() - 21000;
+        assert.strictEqual(onCar.isDemoActive(), true, 'bench head unit with no car: demo after the grace period');
+        onCar.lastRealSignalT = Date.now();
+        assert.strictEqual(onCar.isDemoActive(), false, 'real signals end demo for good');
+
+        const hosts = [];
+        class LateCR extends EventEmitter {
+            constructor() { super(); this._next = 1; this.targets = 'map:1088x480,panel:1920x720,hud:800x480'; this.hostLayers = true; this.hostMask = true; this.renderState = true; }
+            connect() {}
+            close() {}
+            image() { return this._next++; }
+            effect() { return this._next++; }
+            pixels() { return true; }
+            set() {}
+            uniform() {}
+            host(into, opts) { hosts.push(opts); }
+            unhost() {}
+        }
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-ready-'));
+        const r = new OverlayRenderer({ ClusterRender: LateCR, allowPanel: true, wazeStatusPath: path.join(tmpD, 'w.json'), nativeZoomPath: path.join(tmpD, 'z') });
+        let readyTicks = 0;
+        r.onReady = () => { readyTicks++; };
+        r.connect();
+        const model = { units: unitsMod.METRIC_PRESET, profile: { vehicleType: 'ice' }, telemetry: { speedKmh: 0 }, efficiency: {} };
+        r.render(model, { enabled: true, mapHostMode: 'fullview_dials' }, 1000);
+        assert.strictEqual(hosts.length, 0, 'no host before ready: it would go out without mask_mode');
+        r.cr.emit('ready');
+        assert.strictEqual(readyTicks, 0, 'ready tick runs outside the client event');
+        await new Promise((res) => setImmediate(res));
+        assert.strictEqual(readyTicks, 1, 'first tick on ready');
+        r.render(model, { enabled: true, mapHostMode: 'fullview_dials' }, 1100);
+        assert.strictEqual(hosts.length, 1);
+        assert.strictEqual(hosts[0].mask_mode, 1, 'the first host already carries the bezel mask');
+        r.close();
+        fs.rmSync(tmpD, { recursive: true, force: true });
     });
 
     console.log('\nAll ' + passed + ' tests passed.');

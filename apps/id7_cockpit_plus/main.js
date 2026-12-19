@@ -11,7 +11,7 @@
 
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
-const { t: tr, getLanguage, setLanguage } = require('./kit/i18n');
+const { t: tr, getLanguage, setLanguage, getLanguageInfo } = require('./kit/i18n');
 const { installStockBmwFonts, getFontStatus } = require('./bmw_font');
 const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
@@ -143,6 +143,75 @@ function buildPreviewAlertByKey(key, units, seq, liveTpms) {
     return null;
 }
 
+/**
+ * Event-loop lag, CPU and cluster upload rate over 10 s windows (Node 8: hrtime + cpuUsage, no perf_hooks).
+ * Shown on the DIAG page; a stall of 500 ms or more is logged (at most once a minute) with its time, so it
+ * can be lined up with a CarPlay audio dropout.
+ */
+function createPerfMonitor(log, bytesFn) {
+    const INTERVAL_MS = 100;
+    const WINDOW_MS = 10000;
+    const stats = { lagP99: 0, lagMax: 0, cpuPct: 0, uploadKBs: 0, worstLag: 0, worstAt: 0, windows: 0 };
+    let last = process.hrtime();
+    let lags = [];
+    let windowStart = Date.now();
+    let cpuLast = process.cpuUsage();
+    let wallLast = process.hrtime();
+    let bytesLast = bytesFn();
+    let lastWarnAt = 0;
+    const timer = setInterval(() => {
+        const d = process.hrtime(last);
+        last = process.hrtime();
+        lags.push(Math.max(0, d[0] * 1e3 + d[1] / 1e6 - INTERVAL_MS));
+        const now = Date.now();
+        if (now - windowStart < WINDOW_MS) return;
+        const sorted = lags.slice().sort((a, b) => a - b);
+        stats.lagMax = sorted.length ? sorted[sorted.length - 1] : 0;
+        stats.lagP99 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] : 0;
+        const cpu = process.cpuUsage(cpuLast);
+        cpuLast = process.cpuUsage();
+        const wd = process.hrtime(wallLast);
+        wallLast = process.hrtime();
+        const wallUs = wd[0] * 1e6 + wd[1] / 1e3;
+        stats.cpuPct = wallUs > 0 ? ((cpu.user + cpu.system) / wallUs) * 100 : 0;
+        const bytes = bytesFn();
+        stats.uploadKBs = wallUs > 0 ? ((bytes - bytesLast) / 1024) / (wallUs / 1e6) : 0;
+        bytesLast = bytes;
+        if (stats.lagMax > stats.worstLag) {
+            stats.worstLag = stats.lagMax;
+            stats.worstAt = now;
+        }
+        stats.windows++;
+        if (stats.lagMax >= 500 && now - lastWarnAt >= 60000) {
+            lastWarnAt = now;
+            log.warn('event loop stalled ' + Math.round(stats.lagMax) + ' ms (p99 ' + Math.round(stats.lagP99) + ' ms, cpu ' +
+                stats.cpuPct.toFixed(0) + '%, upload ' + stats.uploadKBs.toFixed(0) + ' KB/s) at ' + new Date(now).toISOString());
+        }
+        lags = [];
+        windowStart = now;
+    }, INTERVAL_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return { stats, stop() { clearInterval(timer); } };
+}
+
+function formatPerfLine(stats) {
+    if (!stats || !stats.windows) return 'Load: measuring...';
+    const ago = stats.worstAt ? Math.round((Date.now() - stats.worstAt) / 60000) : 0;
+    return 'Loop lag p99 ' + Math.round(stats.lagP99) + ' ms, max ' + Math.round(stats.lagMax) + ' ms (worst ' +
+        Math.round(stats.worstLag) + ' ms, ' + ago + ' min ago) | CPU ' + stats.cpuPct.toFixed(0) + '% | Upload ' +
+        stats.uploadKBs.toFixed(0) + ' KB/s';
+}
+
+function formatLanguageLine(info, pref) {
+    const li = info || {};
+    let raw = li.raw;
+    if (raw !== undefined && raw !== null && typeof raw === 'object') {
+        try { raw = JSON.stringify(raw); } catch (e) { raw = String(raw); }
+    }
+    return 'App ' + (li.ui || '?') + ' (pref ' + (pref || 'auto') + ') | HMI ' + (li.system || 'unknown') + ' via ' +
+        (li.source || 'none') + (raw !== undefined ? ' raw=' + String(raw).slice(0, 40) + ' (' + li.rawType + (li.kind ? ', ' + li.kind : '') + ')' : '');
+}
+
 function createBackgroundRuntime(bg) {
     const { settings, log, dataDir } = bg;
     setLanguage(settings.get('uiLanguage') || 'auto');
@@ -244,6 +313,7 @@ function createBackgroundRuntime(bg) {
             }
             syncLaneAnimTimer(false);
             syncMediaMarqueeTimer(false);
+            if (state.perf) state.perf.stop();
             hub.stop();
             renderer.close();
         },
@@ -366,18 +436,38 @@ function createBackgroundRuntime(bg) {
     const timer = setInterval(() => {
         try { state.tick(Date.now(), false); } catch (e) { log.warn('tick: ' + (e.message || e)); }
     }, 250);
-    state.tick(Date.now(), false);
+    // No synchronous first render here: it blocked start-up (and MainApp's ACTIVE report) for a whole
+    // frame before cluster-render had even answered. The first frame goes on 'ready'; the 250 ms
+    // interval covers a missing or slow cluster-render.
+    renderer.onReady = () => state.tick(Date.now(), false);
+    state.perf = createPerfMonitor(log, () => renderer.bytesSent);
 
     return state;
 }
 
+// One runtime per process: a failed background() must not leave a second renderer and SignalHub
+// running beside the first when start() builds its own.
+let sharedRuntime = null;
+function getRuntime(ctx) {
+    if (!sharedRuntime) {
+        const rt = createBackgroundRuntime(ctx);
+        const cleanup = rt.cleanup;
+        rt.cleanup = function () {
+            if (sharedRuntime === rt) sharedRuntime = null;
+            return cleanup.apply(rt, arguments);
+        };
+        sharedRuntime = rt;
+    }
+    return sharedRuntime;
+}
+
 mgu.run({
     async background(bg) {
-        return createBackgroundRuntime(bg);
+        return getRuntime(bg);
     },
     async start(ctx) {
         const { ui, settings, log } = ctx;
-        const runtime = ctx.background || createBackgroundRuntime(ctx);
+        const runtime = ctx.background || getRuntime(ctx);
         const { hub, renderer, computeModel, tick } = runtime;
 
         let mainVisible = true;
@@ -624,6 +714,11 @@ mgu.run({
             const wocTag = sum.wazeStatus
                 ? ('woc=' + (sum.wazeStatus.state || '?') + '@' + (sum.wazeStatus.target || '?') + (sum.wazeStatus.error ? '(' + sum.wazeStatus.error + ')' : ''))
                 : 'woc=absent';
+            setTwoRow(
+                'DIAG_SYSTEM',
+                formatLanguageLine(getLanguageInfo(), settings.get('uiLanguage')),
+                formatPerfLine(runtime.perf && runtime.perf.stats)
+            );
             setTwoRow(
                 'DIAG_RENDER',
                 'Cluster & HUD Renderer (' + connState + ' - Font: ' + fontTag + ')',
