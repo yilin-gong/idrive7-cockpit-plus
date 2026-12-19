@@ -15,10 +15,10 @@ const path = require('path');
 
 const UPSTREAM_PINS = {
   idriveAppsRepo: 'robertnisipeanu/idrive-apps',
-  idriveAppsCommit: '115018dc7125637cb7fa9edf005df454716afea9',
-  clusterRenderVersion: '2.9.11',
-  wazeOnClusterVersion: '2.9.8',
-  robertnWazeAppVersion: '0.7.1'
+  idriveAppsCommit: 'a687d9c1f899ae68a9314d0d9ffc4329df939525',
+  clusterRenderVersion: '2.9.12',
+  wazeOnClusterVersion: '2.9.9',
+  robertnWazeAppVersion: '0.8.0'
 };
 
 function replaceExactOrThrow(text, target, replacement, label) {
@@ -271,8 +271,8 @@ function patchHostVideoMask(crDir) {
     );
     vlH = replaceExactOrThrow(
       vlH,
-      'extern const char *const kEdgeAtlasFragmentShader;\nextern const char *const kEdgeBlockFragmentShader;',
-      'extern const char *const kEdgeAtlasFragmentShader;\nextern const char *const kEdgeBlockFragmentShader;\nextern const char *const kMaskAtlasFragmentShader;\nextern const char *const kMaskBlockFragmentShader;',
+      'extern const char *const kEdgeAtlasFragmentShader;\nstd::string edge_block_shader(bool indexed);',
+      'extern const char *const kEdgeAtlasFragmentShader;\nstd::string edge_block_shader(bool indexed);\nextern const char *const kMaskAtlasFragmentShader;\nextern const char *const kMaskBlockFragmentShader;',
       'src/video_layer.h mask shader decls'
     );
     vlH = replaceExactOrThrow(
@@ -323,6 +323,7 @@ function patchHostVideoMask(crDir) {
         '    const float size[2] = {(float)p_.w, (float)p_.h}, zero = 0.0f;',
         '    block_quad_ = g->quad(block_effect_, drawn_params().rect);',
         '    return block_quad_ && g->turn(block_quad_, drawn_params().turn()) && g->texture(block_quad_, "u_image", block_buf_[0]) &&',
+        '           (!dictionary_ || g->uniform(block_quad_, "u_indexed", &zero, 1)) &&',
         '           g->uniform(block_quad_, "u_size", size, 2) && g->uniform(block_quad_, "u_opacity", &zero, 1) &&',
         '           g->show(block_quad_, false) && g->order(block_quad_, order_ + 1);',
         '}',
@@ -374,6 +375,7 @@ function patchHostVideoMask(crDir) {
         '    const bool masked = edge_.has_mask() && mask_fx_[1] && (p_.always_packed || mask_fx_[0]);',
         '    block_quad_ = g->quad(masked ? mask_fx_[1] : block_effect_, r);',
         '    bool ok = block_quad_ && g->turn(block_quad_, drawn_params().turn()) && g->texture(block_quad_, "u_image", block_buf_[0]) &&',
+        '              (!dictionary_ || g->uniform(block_quad_, "u_indexed", &zero, 1)) &&',
         '              g->uniform(block_quad_, "u_size", size, 2) && g->uniform(block_quad_, "u_opacity", &zero, 1) &&',
         '              g->show(block_quad_, false) && g->order(block_quad_, order_ + 1);',
         '    if (ok && masked) {',
@@ -436,7 +438,7 @@ function patchHostVideoMask(crDir) {
         '            if ((p_.always_packed || p_.pan_blocks) && block_buf_[0]) {',
         '                make_block_quads(g_);',
         '                if (block_quad_ && block_bank_)',
-        '                    g_->texture(block_quad_, "u_image", block_buf_[block_bank_]);',
+        '                    bank_quads(block_buf_[block_bank_]);',
         '            }',
         '            show_quads(blocks_shown_);',
         '            set_opacity();',
@@ -472,8 +474,8 @@ function patchHostVideoMask(crDir) {
   if (compH.indexOf('mask_effects()') === -1) {
     compH = replaceExactOrThrow(
       compH,
-      '    int edge_fx_[2] = {0, 0};   /* kEdgeAtlasFragmentShader, kEdgeBlockFragmentShader; 0: no edges */\n    bool edge_tried_ = false;\n    bool edge_effects();',
-      '    int edge_fx_[2] = {0, 0};   /* kEdgeAtlasFragmentShader, kEdgeBlockFragmentShader; 0: no edges */\n    bool edge_tried_ = false;\n    bool edge_effects();\n    int mask_fx_[2] = {0, 0};\n    bool mask_tried_ = false;\n    bool mask_effects();',
+      '    int edge_fx_[3] = {};   /* atlas, direct blocks, indexed blocks */\n    bool edge_tried_ = false;\n    bool edge_effects();',
+      '    int edge_fx_[3] = {};   /* atlas, direct blocks, indexed blocks */\n    bool edge_tried_ = false;\n    bool edge_effects();\n    int mask_fx_[2] = {0, 0};\n    bool mask_tried_ = false;\n    bool mask_effects();',
       'src/compositor.h mask_effects'
     );
     fs.writeFileSync(compHPath, compH, 'utf8');
@@ -516,14 +518,17 @@ function patchHostVideoMask(crDir) {
       [
         '                if (ed.on() && !edge_effects())',
         '                    ed = VideoEdge();',
-        '                if (static_cast<VideoLayer *>(e.layer.get())->set_edge(ed, edge_fx_[0], edge_fx_[1])) {'
+        '                auto *video = static_cast<VideoLayer *>(e.layer.get());',
+        '                if (video->set_edge(ed, edge_fx_[0], edge_fx_[video->dictionary() ? 2 : 1])) {'
       ].join('\n'),
       [
         '                if (ed.on() && !edge_effects())',
         '                    ed.top = ed.bottom = ed.fade = ed.dim = ed.blur = 0;',
-        '                if (ed.has_mask() && !mask_effects())',
+        '                auto *video = static_cast<VideoLayer *>(e.layer.get());',
+        '                /* The mask shaders read direct blocks only: no mask over an indexed (dictionary) map. */',
+        '                if (ed.has_mask() && (video->dictionary() || !mask_effects()))',
         '                    ed.mask_mode = 0;',
-        '                if (static_cast<VideoLayer *>(e.layer.get())->set_edge(ed, edge_fx_[0], edge_fx_[1], mask_fx_[0], mask_fx_[1])) {'
+        '                if (video->set_edge(ed, edge_fx_[0], edge_fx_[video->dictionary() ? 2 : 1], mask_fx_[0], mask_fx_[1])) {'
       ].join('\n'),
       'src/compositor.cpp arrange'
     );

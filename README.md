@@ -19,9 +19,9 @@
 ### 核心功能一览
 
 - **三种精简仪表地图模式**（由单一地图模式选项直接控制，移除冗余叠加范围开关）：
-  1. **`全屏地图 (fullview_dials`，默认)`**：采用 `cluster-render 2.9.11` **原生视频着色器透明度羽化（SDF Alpha-Feather）**，以透明度渐变为主、黑色遮罩为辅，与 KOMBI4 原生表圈刻度自然融合，底部平滑收敛适度避让原车底栏；支持标准档位及 **`28..160 px` 自定义边缘羽化宽度**；自动启用 GPU 极速重绘车速、右侧 BC 卡片、转向卡、ETA 与外圈车况。
+  1. **`全屏地图 (fullview_dials`，默认)`**：采用 `cluster-render 2.9.12` **原生视频着色器透明度羽化（SDF Alpha-Feather）**，以透明度渐变为主、黑色遮罩为辅，与 KOMBI4 原生表圈刻度自然融合，底部平滑收敛适度避让原车底栏；支持标准档位及 **`28..160 px` 自定义边缘羽化宽度**；自动启用 GPU 极速重绘车速、右侧 BC 卡片、转向卡、ETA 与外圈车况。
   2. **`中央小地图 (center_panel)`**：回落宝马原生 `0x100` 梯形地图窗口并保留原车数字车速，呈现纯正原厂观感，同时在 `0x203` 覆盖层**完整保留右侧自绘 BC 卡片、顶部转向卡、底部 ETA 与外圈车况**。
-  3. **`原厂地图模式 (native)`**：全程释放 `panel 0x203`，100% 回归宝马原生 `0x100` 地图与原厂 `0x200` 右侧 BC 卡片（`waze-on-cluster 2.9.8` 自动对原生小地图做适度放大裁切，道路更清晰），同时 HUD（`0x323`）继续正常增强工作。
+  3. **`原厂地图模式 (native)`**：全程释放 `panel 0x203`，100% 回归宝马原生 `0x100` 地图与原厂 `0x200` 右侧 BC 卡片（`waze-on-cluster 2.9.9` 自动对原生小地图做适度放大裁切，道路更清晰），同时 HUD（`0x323`）继续正常增强工作。
 - **GPU 极速重绘车速表**：
   - 接入 `cluster-render` 原生 GPU 文本层（4 字节对齐 R8 字形图集）+ `statusCarSpeed2` 事件直驱刷新，动态响应跟手无拖影。
   - 支持 **运动斜体 / 运动粗体 / 原厂风格** 三种字体、**4 档字号调节**，以及**可选表显速度偏移**（原厂比例或手动 ±km/h 微调，轻松与原车表显对齐）。
@@ -41,11 +41,11 @@
 
 | 组件名 | 类型 | 版本 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **`cluster-render`** | 工具 | `2.9.11` | RAMSES 19 + Dcsm2 仪表与 HUD 合成器，支持 `1632x720`、`host_layers`、原生 GPU 文本层与 KOMBI4 透明度羽化着色器遮罩（基于 `robertnisipeanu/idrive-apps`） |
-| **`waze-on-cluster`** | 工具 | `2.9.8` | FullView CarPlay / AA 解码器（`1632x720`、`--safe 560x500+536+110`、熄火保活、`0x100` 原生小地图适度放大裁切）与 HUD 投影 |
-| **`robertn_waze_cluster`** | 应用 | `0.7.1` | *Maps on cluster* 车机控制界面（适配识别 `1632x720` 全屏补丁状态） |
+| **`cluster-render`** | 工具 | `2.9.12` | RAMSES 19 + Dcsm2 仪表与 HUD 合成器，支持 `1632x720`、`host_layers`、原生 GPU 文本层与 KOMBI4 透明度羽化着色器遮罩（基于 `robertnisipeanu/idrive-apps`） |
+| **`waze-on-cluster`** | 工具 | `2.9.9` | FullView CarPlay / AA 解码器（`1632x720`、`--safe 560x500+536+110`、熄火保活、`0x100` 原生小地图适度放大裁切）与 HUD 投影 |
+| **`robertn_waze_cluster`** | 应用 | `0.8.0` | *Maps on cluster* 车机控制界面（适配识别 `1632x720` 全屏补丁状态） |
 | **`cockpit-fullview`** | 工具 | `1.1.0` | 自动可逆修复旧版 `cluster-render.local.conf` 槽位冲突并禁用重叠原生 C++ 浮窗 |
-| **`id7_cockpit_plus`** | 应用 | `0.9.29` | **Cockpit+ 主程序**：透明度羽化全屏地图、原厂感中央小地图（保留自绘 BC）、GPU 极速车速与偏移校准、`0x40` 精准 BC 切换、弯弧能耗与车辆健康 BC 卡片、自动车型与防黑框适配、简繁英三语与 HUD 增强 |
+| **`id7_cockpit_plus`** | 应用 | `0.9.30` | **Cockpit+ 主程序**：透明度羽化全屏地图、原厂感中央小地图（保留自绘 BC）、GPU 极速车速与偏移校准、`0x40` 精准 BC 切换、弯弧能耗与车辆健康 BC 卡片、自动车型与防黑框适配、简繁英三语与 HUD 增强 |
 
 ### 通过 MGU Store 安装（Releases 源）
 
@@ -60,7 +60,7 @@
 
 > [!IMPORTANT]
 > - 切勿卸载 **`mgu-store`** 和 **`mgu-deploy`**。
-> - 如果此前曾通过其他源安装过 `cluster-render` / `waze-on-cluster`，请在 MGU Store 的 **Sources** 中**暂时仅保留 `Hyperionism/idrive7-cockpit-plus` 一个包含这些组件的源**再点击更新，即可平滑升级至 `cluster-render 2.9.11` 与 `waze-on-cluster 2.9.8`。
+> - 如果此前曾通过其他源安装过 `cluster-render` / `waze-on-cluster`，请在 MGU Store 的 **Sources** 中**暂时仅保留 `Hyperionism/idrive7-cockpit-plus` 一个包含这些组件的源**再点击更新，即可平滑升级至 `cluster-render 2.9.12` 与 `waze-on-cluster 2.9.9`。
 
 ### 本地构建、测试与桌面模拟器
 
@@ -90,9 +90,9 @@ npm run bench
 ### Key Features
 
 - **Three Streamlined Map Modes** (single unified selector, no redundant slot toggle):
-  1. **`FullView Map (fullview_dials`, default)**: Uses `cluster-render 2.9.11`'s **transparency-first analytic KOMBI4 bezel SDF shader** for smooth, natural dial blending and gentle bottom clearance, with preset and custom **`28..160 px`** feather widths, auto-enabling the GPU speedometer, right-wing BC cards, turn card, ETA pill, and outer vitals.
+  1. **`FullView Map (fullview_dials`, default)**: Uses `cluster-render 2.9.12`'s **transparency-first analytic KOMBI4 bezel SDF shader** for smooth, natural dial blending and gentle bottom clearance, with preset and custom **`28..160 px`** feather widths, auto-enabling the GPU speedometer, right-wing BC cards, turn card, ETA pill, and outer vitals.
   2. **`Center Small Map (center_panel)`**: Unhosts the map cleanly to BMW's native `0x100` trapezoid slot with the native OEM digital speed readout while keeping **Cockpit+'s self-drawn right BC cards, top turn card, bottom ETA pill, and outer vitals** active on `0x203`.
-  3. **`Pure Stock Map (native)`**: Releases `panel 0x203` completely for genuine stock `0x100` map (with `waze-on-cluster 2.9.8`'s ~1.33x centered zoom crop) and stock `0x200` BC card, while HUD (`0x323`) remains active.
+  3. **`Pure Stock Map (native)`**: Releases `panel 0x203` completely for genuine stock `0x100` map (with `waze-on-cluster 2.9.9`'s ~1.33x centered zoom crop) and stock `0x200` BC card, while HUD (`0x323`) remains active.
 - **GPU-Accelerated Speedometer**:
   - Uses `cluster-render`'s native GPU text layer (4-byte aligned R8 glyph atlas) + event-driven `statusCarSpeed2` updates for crisp, low-latency speed readouts.
   - Configurable **Sport Italic / Sport Bold / OEM** fonts, **4 size scales**, and optional **speed display offset compensation** (OEM curve or manual ±km/h).
@@ -110,11 +110,11 @@ npm run bench
 
 | Component | Kind | Version | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`cluster-render`** | Tool | `2.9.11` | RAMSES 19 + Dcsm2 cluster/HUD compositor with `1632x720`, `host_layers`, native GPU text layers & transparency-feathered KOMBI4 bezel SDF shader |
-| **`waze-on-cluster`** | Tool | `2.9.8` | FullView CarPlay / AA H.264 decoder (`1632x720`, `--safe 560x500+536+110`, standby keep-alive, centered `0x100` zoom crop) + HUD projection |
-| **`robertn_waze_cluster`** | App | `0.7.1` | *Maps on Cluster* iDrive UI (recognizes `1632x720` FullView patching) |
+| **`cluster-render`** | Tool | `2.9.12` | RAMSES 19 + Dcsm2 cluster/HUD compositor with `1632x720`, `host_layers`, native GPU text layers & transparency-feathered KOMBI4 bezel SDF shader |
+| **`waze-on-cluster`** | Tool | `2.9.9` | FullView CarPlay / AA H.264 decoder (`1632x720`, `--safe 560x500+536+110`, standby keep-alive, centered `0x100` zoom crop) + HUD projection |
+| **`robertn_waze_cluster`** | App | `0.8.0` | *Maps on Cluster* iDrive UI (recognizes `1632x720` FullView patching) |
 | **`cockpit-fullview`** | Tool | `1.1.0` | Reversibly repairs conflicting `cluster-render.local.conf` overrides and disables overlapping native C++ pods |
-| **`id7_cockpit_plus`** | App | `0.9.29` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, adaptive vehicle/anti-blackbox, `zh-CN`/`zh-TW`/`en`, HUD nav & Position Studio |
+| **`id7_cockpit_plus`** | App | `0.9.30` | **Cockpit+**: alpha-feathered FullView, OEM-style `0x100` Center Small Map + BC cards, GPU speedometer + offset, `0x40` BC cycling, Efficiency & Vehicle Health BC widgets, adaptive vehicle/anti-blackbox, `zh-CN`/`zh-TW`/`en`, HUD nav & Position Studio |
 
 ### Install via MGU Store (Releases Feed)
 
@@ -128,7 +128,7 @@ npm run bench
 
 > [!IMPORTANT]
 > - **Never uninstall `mgu-store` or `mgu-deploy`.**
-> - **Before installing or updating**, if you previously added any other source that provides `cluster-render` or `waze-on-cluster`, please **remove those other sources in MGU Store → Sources and keep only `Hyperionism/idrive7-cockpit-plus`** (among sources carrying those components), then install/update so `cluster-render 2.9.11` and `waze-on-cluster 2.9.8` upgrade cleanly without version conflicts.
+> - **Before installing or updating**, if you previously added any other source that provides `cluster-render` or `waze-on-cluster`, please **remove those other sources in MGU Store → Sources and keep only `Hyperionism/idrive7-cockpit-plus`** (among sources carrying those components), then install/update so `cluster-render 2.9.12` and `waze-on-cluster 2.9.9` upgrade cleanly without version conflicts.
 
 ### Local Build & Test
 
