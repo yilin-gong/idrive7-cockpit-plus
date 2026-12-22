@@ -592,9 +592,11 @@ function patchCarplayPhysicalSize(wocDir) {
       cp,
       '    var g = { w: w, h: h, mmw: RES_DEFAULT.mmw, mmh: RES_DEFAULT.mmh, safew: d.safew, safeh: d.safeh, safex: d.safex, safey: d.safey };',
       [
-        '    /* COCKPIT_PROPORTIONAL_MM: keep ~200 PPI at 1632x720 (207x92mm) so iOS stays on @2x instead of @3x */',
-        '    var mmw = (w === 1632 && h === 720) ? 207 : RES_DEFAULT.mmw;',
-        '    var mmh = (w === 1632 && h === 720) ? 92 : RES_DEFAULT.mmh;',
+        '    /* COCKPIT_PROPORTIONAL_MM: keep ~200 PPI at 1632x720 (207x92mm) so iOS stays on @2x instead of @3x,',
+        '     * unless the driver chose the larger map (cockpitMapSize: 138x61mm, what Cockpit+ 0.9.22 advertised) */',
+        "    var detail = w === 1632 && h === 720 && cockpitMapSize() === 'detail';",
+        '    var mmw = detail ? 207 : RES_DEFAULT.mmw;',
+        '    var mmh = detail ? 92 : RES_DEFAULT.mmh;',
         '    var g = { w: w, h: h, mmw: mmw, mmh: mmh, safew: d.safew, safeh: d.safeh, safex: d.safex, safey: d.safey };'
       ].join('\n'),
       'patch/carplay_patch.js resFor'
@@ -608,8 +610,131 @@ function patchCarplayPhysicalSize(wocDir) {
       ].join('\n'),
       'patch/carplay_patch.js resState'
     );
+    cp = replaceExactOrThrow(
+      cp,
+      'function resFor(panel, res, safe, mapAlone) {',
+      [
+        '/* COCKPIT_MAP_SIZE: the physical size the 1632x720 cluster display is advertised with, as patchd saved the',
+        " * driver's choice: 'detail' (207x92mm, the default) or 'large' (138x61mm). While patchd changes it, the size",
+        ' * asked for comes in the environment: the choice is saved once its plan is made. */',
+        'function cockpitMapSize() {',
+        '    var want = process.env.COCKPIT_MAP_SIZE;',
+        "    if (want === 'large' || want === 'detail') return want;",
+        '    try {',
+        "        var f = path.join(process.env.WOC_STATE_DIR || '/var/opt/waze-on-cluster', 'cockpit-map-size');",
+        "        return fs.readFileSync(f, 'utf8').trim() === 'large' ? 'large' : 'detail';",
+        "    } catch (e) { return 'detail'; }",
+        '}',
+        'function resFor(panel, res, safe, mapAlone) {'
+      ].join('\n'),
+      'patch/carplay_patch.js map size'
+    );
     fs.writeFileSync(cpPath, cp, 'utf8');
   }
+}
+
+// The driver's CarPlay map size, switched from Cockpit+ through patchd's socket: the patch is planned again without
+// restarting carplay, so it applies at the next head-unit start and never cuts the music. Not through inmemApply,
+// which takes a working patch down when a plan cannot be made and puts a proven one back on trial (one carplay
+// crash would then turn it off): the edits are the same here, only the advertised millimetres differ.
+function patchMapSizeCommand(wocDir) {
+  const p = path.join(wocDir, 'patch', 'patchd.js');
+  let s = fs.readFileSync(p, 'utf8');
+  if (s.indexOf('COCKPIT_MAP_SIZE') !== -1) return;
+  s = replaceExactOrThrow(
+    s,
+    "var AA_CARD_FILE = path.join(STATE_DIR, 'aa-card');",
+    [
+      "var AA_CARD_FILE = path.join(STATE_DIR, 'aa-card');",
+      '/* COCKPIT_MAP_SIZE: read by carplay_patch.js when it plans */',
+      "var COCKPIT_SIZE_FILE = path.join(STATE_DIR, 'cockpit-map-size');",
+      '/* What the plan in use advertises; the saved choice only without such a plan. */',
+      'function cockpitMapSize() {',
+      "    var r = inmem.current('carplay'), m = r && /^1632x720\\/(\\d+)x/.exec((r.writes && r.writes.res) || '');",
+      "    return (m ? m[1] === '138' : (readText(COCKPIT_SIZE_FILE) || '').trim() === 'large') ? 'large' : 'detail';",
+      '}'
+    ].join('\n'),
+    'patch/patchd.js map size file'
+  );
+  s = replaceExactOrThrow(
+    s,
+    '        msg.own_settings = ownSettings();\n        ensureViewFiles();',
+    [
+      '        msg.own_settings = ownSettings();',
+      '        msg.cockpit_map_size = cockpitMapSize();',
+      "        msg.cockpit_map_planned = !!inmem.current('carplay');",
+      '        ensureViewFiles();'
+    ].join('\n'),
+    'patch/patchd.js map size status'
+  );
+  s = replaceExactOrThrow(
+    s,
+    "    if (msg.cmd === 'apply' || msg.cmd === 'revert') {\n        var panel = msg.panel;",
+    [
+      "    if (msg.cmd === 'cockpit-map-size') {",
+      "        if (msg.value !== 'detail' && msg.value !== 'large') { refuse('value must be detail or large'); return; }",
+      '        if (msg.value === cockpitMapSize()) { status(); return; }',
+      "        var crec = inmem.current('carplay');",
+      '        /* no plan in use: the choice waits for the next one */',
+      '        if (!crec) {',
+      "            try { saveFile(COCKPIT_SIZE_FILE, msg.value + '\\n'); } catch (e) { refuse('saving the choice failed: ' + e.message); return; }",
+      '            invalidateStatusCache(CP);',
+      '            status();',
+      '            return;',
+      '        }',
+      "        operate('carplay', 'applying', function (cb) {",
+      "            process.env.COCKPIT_MAP_SIZE = msg.value;   /* for the plan's child, started at once */",
+      "            /* A plan that cannot be made leaves the one in use, its record and this start's arm as they are. */",
+      "            inmem.makePlan('carplay', crec.args || [], 60000, function (e, rec) {",
+      "                if (e) { cb(new Error('the map size could not be planned (' + (e.message + '').split('\\n')[0].slice(0, 80) + ')')); return; }",
+      '                /* The same edits at the same sites: as proven as before. */',
+      '                try {',
+      "                    if (crec.proven === true && crec.trial !== true && rec.coding === crec.coding) inmem.update('carplay', { proven: true, trial: false });",
+      "                } catch (e2) { log('carplay: map size: ' + e2.message); }",
+      "                try { saveFile(COCKPIT_SIZE_FILE, msg.value + '\\n'); } catch (e3) { cb(new Error('saving the choice failed: ' + e3.message)); return; }",
+      "                log('carplay: cluster map size ' + msg.value + ' planned');",
+      '                armNow(CP, true, function (r) {',
+      "                    if (r.action !== 'armed' || r.armFailed) { cb(new Error('boot recovery did not arm it (' + (r.armFailed || r.action) + ')')); return; }",
+      "                    activate(CP, 'apply', true, cb);",
+      '                });',
+      '            });',
+      '            delete process.env.COCKPIT_MAP_SIZE;',
+      '        });',
+      '        return;',
+      '    }',
+      "    if (msg.cmd === 'apply' || msg.cmd === 'revert') {",
+      '        var panel = msg.panel;'
+    ].join('\n'),
+    'patch/patchd.js map size command'
+  );
+  fs.writeFileSync(p, s, 'utf8');
+}
+
+// Maps on cluster's Save logs also takes what Cockpit+ leaves in /dev/shm/cockpit-plus-<uid>, so one file holds both.
+// Any app can make such a folder, and a reinstalled Cockpit+ may have another uid: the newest one, not a link, and
+// only the files we know, none of them large.
+function patchCollectLogs(wocDir) {
+  const p = path.join(wocDir, 'tools', 'collect-logs.sh');
+  let s = fs.readFileSync(p, 'utf8');
+  if (s.indexOf('COCKPIT_LOGS') !== -1) return;
+  s = replaceExactOrThrow(
+    s,
+    'copy "$ROOT/var/opt/waze-on-cluster/boot-recovery.json" boot-recovery.json\n',
+    [
+      "# COCKPIT_LOGS: Cockpit+'s report, log and settings (written by the app just before it asks for a save)",
+      'd=$(ls -dt "$ROOT"/dev/shm/cockpit-plus-* 2>/dev/null | head -n 1)',
+      'if [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ]; then',
+      '    for f in report.txt events.json settings.json app.log app.log.1; do',
+      '        if [ -f "$d/$f" ] && [ ! -L "$d/$f" ] && [ "$(wc -c < "$d/$f")" -le 1048576 ]; then copy "$d/$f" "cockpit-$f"; fi',
+      '    done',
+      'fi',
+      'copy "$ROOT/var/opt/waze-on-cluster/cockpit-map-size" cockpit-map-size.txt',
+      'copy "$ROOT/var/opt/waze-on-cluster/boot-recovery.json" boot-recovery.json',
+      ''
+    ].join('\n'),
+    'tools/collect-logs.sh'
+  );
+  fs.writeFileSync(p, s, 'utf8');
 }
 
 function patchNativeMapZoom(wocDir) {
@@ -817,6 +942,9 @@ function patchIdriveApps(rootDir) {
     }
     fs.writeFileSync(patchdPath, patchd, 'utf8');
   }
+  // 4b. The CarPlay map size choice, and Cockpit+'s files in the Save logs archive
+  patchMapSizeCommand(wocDir);
+  patchCollectLogs(wocDir);
 
   // 5. Bump waze-on-cluster SemVer (> 2.0.29 forks), ensure uninstallable & align app release/UI
   const wocCompPath = path.join(wocDir, 'component.json');

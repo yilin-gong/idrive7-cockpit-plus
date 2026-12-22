@@ -311,9 +311,23 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   fs.writeFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'tex_size = 1088x480\nhosted_vpp_scale = 0\nalways_packed = 0\nidle_ms = 60000\nstall_ms = 6000\n', 'utf8');
   fs.writeFileSync(
     path.join(wocDir, 'patch', 'patchd.js'),
-    "function planArgs(panel, mode) {\n    var args = ['--panel', panel];\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n",
+    "function planArgs(panel, mode) {\n    var args = ['--panel', panel];\n    return args;\n}\nvar keep = rec && rec.enabled === true && Array.isArray(rec.args) && rec.args.length ? rec.args : null;\n" + [
+      "var AA_CARD_FILE = path.join(STATE_DIR, 'aa-card');",
+      'function status() {',
+      '        msg.own_settings = ownSettings();',
+      '        ensureViewFiles();',
+      '}',
+      'function handle(msg, sock) {',
+      "    if (msg.cmd === 'apply' || msg.cmd === 'revert') {",
+      '        var panel = msg.panel;',
+      '    }',
+      '}',
+      ''
+    ].join('\n'),
     'utf8'
   );
+  fs.mkdirSync(path.join(wocDir, 'tools'), { recursive: true });
+  fs.writeFileSync(path.join(wocDir, 'tools', 'collect-logs.sh'), '#!/bin/sh\ncopy "$ROOT/var/opt/waze-on-cluster/boot-recovery.json" boot-recovery.json\n', 'utf8');
   fs.writeFileSync(
     path.join(wocDir, 'patch', 'carplay_patch.js'),
     [
@@ -323,7 +337,7 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
       '    var ours = g.mmw === RES_DEFAULT.mmw && g.mmh === RES_DEFAULT.mmh;',
       '    return ours;',
       '}',
-      'function resFor(panel, res, safe) {',
+      'function resFor(panel, res, safe, mapAlone) {',
       '    var w = 1632, h = 720, d = { safew: 100, safeh: 100, safex: 0, safey: 0 };',
       '    var g = { w: w, h: h, mmw: RES_DEFAULT.mmw, mmh: RES_DEFAULT.mmh, safew: d.safew, safeh: d.safeh, safex: d.safex, safey: d.safey };',
       '    return g;',
@@ -415,6 +429,27 @@ function testFullviewUpstreamPatcherAndExtraCatalog() {
   assert.ok(/^\s*always_packed\s*=\s*0\s*$/m.test(fs.readFileSync(path.join(wocDir, 'waze-on-cluster.conf'), 'utf8')));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitFullviewResArgs'));
   assert.ok(fs.readFileSync(path.join(wocDir, 'patch', 'patchd.js'), 'utf8').includes('cockpitMigrateKeepArgs'));
+
+  // The driver's CarPlay map size: patchd takes and reports it, never restarting carplay for it; resFor reads it
+  assert.ok(patchdOut.includes("msg.cmd === 'cockpit-map-size'") && patchdOut.includes('msg.cockpit_map_size = cockpitMapSize();'));
+  assert.ok(patchdOut.includes("inmem.makePlan('carplay', crec.args || []") && patchdOut.includes("activate(CP, 'apply', true, cb);"), 'planned again without a carplay restart');
+  assert.ok(patchdOut.includes("inmem.update('carplay', { proven: true, trial: false })"), 'a proven patch stays proven');
+  assert.ok(patchdOut.indexOf("msg.cmd === 'cockpit-map-size'") < patchdOut.indexOf("msg.cmd === 'apply'"));
+  const sizeDir = path.join(tmp, 'woc-state');
+  fs.mkdirSync(sizeDir, { recursive: true });
+  const sizeEnv = { WOC_STATE_DIR: sizeDir };
+  const resFor = new Function('fs', 'path', 'process', cpOut + '\nreturn resFor;')(fs, path, { env: sizeEnv });
+  const mm = () => { const g = resFor('high', '1632x720'); return g.mmw + 'x' + g.mmh; };
+  assert.strictEqual(mm(), '207x92', 'no choice saved: more map');
+  fs.writeFileSync(path.join(sizeDir, 'cockpit-map-size'), 'large\n');
+  assert.strictEqual(mm(), '138x61', 'larger map: the size 0.9.22 advertised');
+  sizeEnv.COCKPIT_MAP_SIZE = 'detail';
+  assert.strictEqual(mm(), '207x92', 'the size patchd is changing to wins over the saved one');
+  delete sizeEnv.COCKPIT_MAP_SIZE;
+  fs.writeFileSync(path.join(sizeDir, 'cockpit-map-size'), 'nonsense');
+  assert.strictEqual(mm(), '207x92');
+  const collect = fs.readFileSync(path.join(wocDir, 'tools', 'collect-logs.sh'), 'utf8');
+  assert.ok(collect.includes('/dev/shm/cockpit-plus-*') && collect.includes('copy "$d/$f" "cockpit-$f"') && collect.includes('boot-recovery.json" boot-recovery.json'));
 
   // Verify loadExtraCatalogEntries merges upstream-built tool & app artifacts cleanly
   const upDir = path.join(tmp, 'upstream-out');

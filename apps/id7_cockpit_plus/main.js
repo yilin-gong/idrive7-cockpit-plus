@@ -11,6 +11,10 @@
 
 // First: later requires (kit, renderer, signals) then load from the V8 code cache (see code_cache.js)
 try { require('./code_cache').install(__dirname); } catch (e) { /* modules compile as usual */ }
+// Our one canvas screen is a still picture: without this the kit would also connect to mgu-render's GPU path and
+// send it something twice a second for as long as Cockpit+ runs.
+process.env.MGU_RENDERER = 'software';
+const path = require('path');
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { t: tr, getLanguage, setLanguage, getLanguageInfo } = require('./kit/i18n');
@@ -19,7 +23,9 @@ const { SignalHub } = require('./signals');
 const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
-const { lowerOwnPriority, readCarplayWifi, formatWifiLine } = require('./carplay_link');
+const { lowerOwnPriority, readCarplayWifi, formatWifiBand, formatWifiLine } = require('./carplay_link');
+const { DropoutReport, drawQrPage, hms, filesText, silencesText, sizeText, sizeNote, PAGE_W, PAGE_H } = require('./dropout_report');
+const { Canvas } = require('./kit/canvas');
 const { formatTemp, formatSpeed } = require('./units');
 
 function asciiOnly(str) {
@@ -325,6 +331,8 @@ function createBackgroundRuntime(bg) {
         cleanup() {
             clearInterval(timer);
             if (wifiTimer) clearInterval(wifiTimer);
+            if (linkTimer) clearInterval(linkTimer);
+            if (state.report) state.report.stop();
             if (speedFastTimer) {
                 clearTimeout(speedFastTimer);
                 speedFastTimer = null;
@@ -424,6 +432,8 @@ function createBackgroundRuntime(bg) {
     // so a retry (start() after a failed background()) does not leave a second renderer and hub running.
     let timer = null;
     let wifiTimer = null;
+    let linkTimer = null;
+    const lastMedia = () => (hub.mediaTracker && !hub.isDemoActive() ? hub.mediaTracker.snapshot(Date.now(), false) : null);
     try {
         hub.onCallStateChange = () => {
             try { state.tick(Date.now(), false); } catch (e) { log.warn('call tick: ' + (e.message || e)); }
@@ -493,9 +503,42 @@ function createBackgroundRuntime(bg) {
         wifiTimer = setInterval(pollWifi, 15000);
         if (wifiTimer && typeof wifiTimer.unref === 'function') wifiTimer.unref();
 
+        // music dropouts: the driver's marks, quiet moments on the phone link, and the file for a phone
+        state.report = new DropoutReport({
+            dataDir, log, logFile: dataDir ? path.join(dataDir, ((bg.spec && bg.spec.id) || 'id7_cockpit_plus') + '.log') : null,
+            version: (bg.spec && bg.spec.version) || '?',
+            settings: () => settings.values,
+            state: () => {
+                const sum = renderer.lastSummary || {}, m = lastMedia(), pf = (state.perf && state.perf.stats) || {};
+                // no title, artist or place: the file is handed on
+                return {
+                    media: m ? { source: m.source, playing: m.playing, elapsedSec: m.elapsedSec, totalSec: m.totalSec, lyric: Boolean(m.lyric) } : null,
+                    wifi: state.wifi || null, speedKmh: hub.live && typeof hub.live.speedKmh === 'number' ? Math.round(hub.live.speedKmh) : null,
+                    page: sum.rightWidgetPage, map: sum.hostModeActive, hosting: sum.hostingState, woc: sum.wazeStatus ? sum.wazeStatus.state : null,
+                    ready: Boolean(renderer.ready), marquee: Boolean(renderer.mediaMarqueeActive),
+                    cpuPct: Math.round(pf.cpuPct || 0), lagMax: Math.round(pf.lagMax || 0), worstLag: Math.round(pf.worstLag || 0), sentKBs: Math.round(pf.sentKBs || 0),
+                };
+            },
+        });
+        // whether CarPlay's music plays, as LinkWatch wants it: on some units only the HMI's media display tells
+        const carplayMusic = () => {
+            const m = lastMedia();
+            if (!m || !m.active) return 'no';
+            if (m.source === 'CarPlay') return m.playing ? 'yes' : 'no';
+            return m.source === 'HMI' ? (m.playing ? 'maybe' : 'stopped') : 'no';
+        };
+        linkTimer = setInterval(() => {
+            // without the media signals (Cockpit+ off, or its media and trip pages) nothing can be told
+            if (!state.wifi || !state.wifi.carplay || !hub.activeWatchers().media) return;
+            try { state.report.sampleLink(carplayMusic()); } catch (e) { log.warn('link: ' + (e.message || e)); }
+        }, 500);
+        if (linkTimer && typeof linkTimer.unref === 'function') linkTimer.unref();
+
     } catch (e) {
         if (timer) clearInterval(timer);
         if (wifiTimer) clearInterval(wifiTimer);
+        if (linkTimer) clearInterval(linkTimer);
+        try { if (state.report) state.report.stop(); } catch (e2) { /* ignore */ }
         try { if (state.perf) state.perf.stop(); } catch (e2) { /* ignore */ }
         try { hub.stop(); } catch (e2) { /* ignore */ }
         try { renderer.close(); } catch (e2) { /* ignore */ }
@@ -1101,7 +1144,48 @@ mgu.run({
             }).catch(() => {});
         });
 
+        const report = runtime.report;
+        let reportVisible = false, qrVisible = false, qrKey = '', qrTimer = null;
+        const reportOffsetMin = () => (hub.live && typeof hub.live.carClockOffsetMin === 'number' ? hub.live.carClockOffsetMin : null);
+        function syncReport() {
+            if (!reportVisible && !qrVisible) return;
+            const v = report.view(), nowMs = Date.now(), offsetMin = reportOffsetMin();
+            const clock = (ms) => hms(ms, offsetMin, nowMs);
+            if (reportVisible) {
+                setTwoRow('REPORT_STATUS', tr('Saved files') + ': ' + (v.service ? v.count : '--'), filesText(v, tr).text);
+                setTwoRow('REPORT_EVENTS', tr('Marked dropouts') + ': ' + (v.marks.length ? v.marks.length + '  (' + clock(v.marks[v.marks.length - 1]) + ')' : tr('none')),
+                    tr('Phone link silent') + ': ' + (v.silences.length > 1 ? v.silences.length + '  ' : '') + silencesText(v, 1, clock, tr));
+                setTwoRow('REPORT_SIZE', tr('CarPlay map size') + ': ' + sizeText(v, tr), sizeNote(v, tr));
+            }
+            if (qrVisible && !qrTimer) qrTimer = setTimeout(showQrPage, 100);     // changes that come together: one picture
+        }
+        function showQrPage() {
+            qrTimer = null;
+            if (!qrVisible) return;
+            const v = report.view(), nowMs = Date.now(), w = runtime.wifi;
+            const info = { version: ctx.spec && ctx.spec.version, wifi: formatWifiBand(w), wifiBand: w && w.carplay ? w.band : null, offsetMin: reportOffsetMin() };
+            const key = JSON.stringify([v, info, new Date(nowMs).toDateString(), getLanguage()]);
+            if (key === qrKey) return;
+            qrKey = key;
+            info.nowMs = nowMs;
+            const failed = (e) => log.warn('qr page: ' + ((e && e.message) || e));
+            try { Promise.resolve(ui.image('REPORT_QR_GFX', drawQrPage(new Canvas(PAGE_W, PAGE_H), v, info, tr))).catch(failed); } catch (e) { failed(e); }
+        }
+        report.on('change', () => { try { syncReport(); } catch (e) { log.warn('report page: ' + (e.message || e)); } });
+        ui.onClick('BTN_REPORT', () => ui.open('REPORT'));
+        ui.onClick('BTN_REPORT_MARK', () => report.mark());
+        ui.onClick('BTN_REPORT_QR', () => ui.open('REPORT_QR'));
+        ui.onClick('REPORT_STATUS', () => ui.open('REPORT_QR'));
+        ui.onClick('REPORT_EVENTS', () => ui.open('REPORT_QR'));
+        ui.onClick('REPORT_SIZE', () => { report.toggleMapSize(); syncReport(); });
+
         ui.onVisible((name, shown) => {
+            if (name === 'REPORT' || name === 'REPORT_QR') {
+                if (name === 'REPORT') reportVisible = shown; else { qrVisible = shown; qrKey = ''; }
+                report.page(shown);
+                syncReport();
+                return;
+            }
             if (name === 'MAIN') {
                 mainVisible = shown;
                 if (shown) tick(Date.now(), true);

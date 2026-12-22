@@ -292,6 +292,11 @@
         ],
         [
           "button",
+          "BTN_REPORT",
+          "Music dropouts: record & QR code"
+        ],
+        [
+          "button",
           "BTN_DIAG",
           "Live Telemetry & Diagnostics"
         ]
@@ -523,6 +528,45 @@
           "Adjust HUD position (free X/Y)..."
         ]
       ]
+    },
+    {
+      "name": "REPORT",
+      "kind": "menu",
+      "title": "Music dropouts",
+      "repoLink": false,
+      "items": [
+        [
+          "button",
+          "BTN_REPORT_MARK",
+          "Music just cut out: record and save"
+        ],
+        [
+          "tworow",
+          "REPORT_STATUS",
+          "Saved files"
+        ],
+        [
+          "button",
+          "BTN_REPORT_QR",
+          "Show the QR code (download to a phone)"
+        ],
+        [
+          "tworow",
+          "REPORT_EVENTS",
+          "Recorded"
+        ],
+        [
+          "tworow",
+          "REPORT_SIZE",
+          "CarPlay map size"
+        ]
+      ]
+    },
+    {
+      "name": "REPORT_QR",
+      "kind": "canvas",
+      "title": "Music dropout file",
+      "repoLink": false
     },
     {
       "name": "DIAG",

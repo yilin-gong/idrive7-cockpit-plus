@@ -39,12 +39,16 @@ function readCarplayWifi(file) {
     }
 }
 
+/** The band alone, without words to translate. */
+function formatWifiBand(w) {
+    return w && w.carplay && w.band ? 'CarPlay Wi-Fi ' + (w.band === '5' ? '5 GHz' : '2.4 GHz') + (w.freq ? ' (' + w.freq + ' MHz)' : '') : 'CarPlay Wi-Fi --';
+}
+
 function formatWifiLine(w) {
     if (!w) return 'CarPlay Wi-Fi: n/a';
     if (!w.carplay) return 'CarPlay Wi-Fi: no session';
     if (!w.band) return 'CarPlay Wi-Fi: band unknown';
-    return 'CarPlay Wi-Fi ' + (w.band === '5' ? '5 GHz' : '2.4 GHz') + (w.freq ? ' (' + w.freq + ' MHz)' : '') +
-        (w.band === '2.4' ? ' - audio may cut out: turn the iPhone Wi-Fi off and on' : '');
+    return formatWifiBand(w) + (w.band === '2.4' ? ' - audio may cut out: turn the iPhone Wi-Fi off and on' : '');
 }
 
-module.exports = { lowerOwnPriority, readCarplayWifi, formatWifiLine, WIFI_BAND_FILE };
+module.exports = { lowerOwnPriority, readCarplayWifi, formatWifiBand, formatWifiLine, WIFI_BAND_FILE };

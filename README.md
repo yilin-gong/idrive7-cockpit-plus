@@ -62,6 +62,13 @@
 > - 切勿卸载 **`mgu-store`** 和 **`mgu-deploy`**。
 > - 如果此前曾通过其他源安装过 `cluster-render` / `waze-on-cluster`，请在 MGU Store 的 **Sources** 中**暂时仅保留 `Hyperionism/idrive7-cockpit-plus` 一个包含这些组件的源**再点击更新，即可平滑升级至 `cluster-render 2.9.12` 与 `waze-on-cluster 2.9.9`。
 
+### 音乐断音：在车机上记录并扫码导出
+
+1. 听到断音后一小时内，打开 **Cockpit+ → 音乐断音：记录并扫码导出**，按 **刚才音乐断了：记录并保存**。保存大约一分钟。每秒采样只保存在内存里，熄火后就没有了。
+2. 停车，打开车机的 Wi-Fi 热点，手机连上它，按 **显示二维码**，扫码后下载最新的 `woc-logs-….tar.gz`。手机连热点时，无线 CarPlay 可能会断开；也可以用另一部手机下载。
+3. 文件里有 Cockpit+ 和 Maps on cluster 的日志、手机 Wi-Fi 的状态和每次断音的时间。车架号、Wi-Fi 名称和地址会被去掉。
+4. 同一页的 **CarPlay 地图尺寸** 可以换成 0.9.22 用的尺寸（地图更大，显示范围更小），重启车机后生效。
+
 ### 本地构建、测试与桌面模拟器
 
 ```sh
@@ -129,6 +136,13 @@ npm run bench
 > [!IMPORTANT]
 > - **Never uninstall `mgu-store` or `mgu-deploy`.**
 > - **Before installing or updating**, if you previously added any other source that provides `cluster-render` or `waze-on-cluster`, please **remove those other sources in MGU Store → Sources and keep only `Hyperionism/idrive7-cockpit-plus`** (among sources carrying those components), then install/update so `cluster-render 2.9.12` and `waze-on-cluster 2.9.9` upgrade cleanly without version conflicts.
+
+### Music dropouts: record them on the car and export by QR code
+
+1. Within an hour of a dropout, open **Cockpit+ → Music dropouts: record & QR code** and press **Music just cut out: record and save**. Saving takes about a minute. The per-second samples are kept in RAM only and are gone once the car is off.
+2. Park, turn on the car's Wi-Fi hotspot, connect the phone to it, press **Show the QR code**, scan it and download the newest `woc-logs-….tar.gz`. Wireless CarPlay may end while the phone is on the hotspot; another phone can download the file too.
+3. The file holds the logs of Cockpit+ and Maps on cluster, the state of the phone's Wi-Fi link and the time of each dropout. The VIN, Wi-Fi names and addresses are removed.
+4. **CarPlay map size** on the same page switches to the size 0.9.22 used (a larger map that shows less area); it applies after a head unit restart.
 
 ### Local Build & Test
 

@@ -124,7 +124,8 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" --title "Cockpit+ v${VER} (FullView Stack)" --notes "$NOTES"
+            # --target: a run started from the Actions page has no tag yet; tag the commit that was built, not main
+            gh release create "$TAG" "${ASSETS[@]}" --target "${{ github.sha }}" --title "Cockpit+ v${VER} (FullView Stack)" --notes "$NOTES"
           fi
 
       - name: Create or update floating catalog release for MGU Store

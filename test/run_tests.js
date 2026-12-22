@@ -66,7 +66,9 @@ const { check: diagCheck } = require(path.join(KIT_RT, 'readonly-diag'));
 const { headUnit } = require(path.join(VENDOR, 'kit', 'tools', 'hu-stub.js'));
 
 let passed = 0;
+// ONLY=<part of a name> runs just the tests whose name holds it
 async function test(name, fn) {
+    if (process.env.ONLY && name.indexOf(process.env.ONLY) < 0) return;
     await fn();
     passed++;
     console.log('PASS ' + name);
@@ -855,7 +857,12 @@ function inBox(x, y, box) {
         const errors = [];
         const cellsUpdated = {};
         const log = { info: () => {}, warn: () => {}, error: (...a) => errors.push(a.join(' ')), debug: () => {} };
-        const hu = headUnit(stageDir, { live: true, dataDir, log });
+        const pictures = [];
+        const prevReport = [process.env.COCKPIT_LOGS_SOCK, process.env.COCKPIT_PATCH_SOCK, process.env.COCKPIT_REPORT_DIR];
+        process.env.COCKPIT_LOGS_SOCK = path.join(tmpDir, 'no-logs.sock');
+        process.env.COCKPIT_PATCH_SOCK = path.join(tmpDir, 'no-patch.sock');
+        process.env.COCKPIT_REPORT_DIR = path.join(tmpDir, 'report');
+        const hu = headUnit(stageDir, { live: true, dataDir, log, image: async (name, cv) => { pictures.push({ name, w: cv.w, h: cv.h }); } });
         const origCells = hu.ui.cells;
         hu.ui.cells = (name, row, obj) => {
             cellsUpdated[name] = obj;
@@ -924,6 +931,20 @@ function inBox(x, y, box) {
                     }
                 });
             });
+            hu.ui.comp('BTN_REPORT').emit('action', {});
+            await wait(20);
+            assert(hu.stack.includes('REPORT'), 'BTN_REPORT must open the music dropout page');
+            hu.ui.comp('BTN_REPORT_MARK').emit('action', {});
+            await wait(20);
+            assert(JSON.parse(fs.readFileSync(path.join(dataDir, 'dropout-events.json'), 'utf8'))[0].type === 'mark', 'the mark is kept in the app data');
+            assert(cellsUpdated.REPORT_STATUS && cellsUpdated.REPORT_EVENTS && cellsUpdated.REPORT_SIZE);
+            hu.ui.comp('BTN_REPORT_QR').emit('action', {});
+            await wait(250);
+            assert(hu.stack.includes('REPORT_QR'), 'BTN_REPORT_QR must open the QR page');
+            assert(pictures.some((x) => x.name === 'REPORT_QR_GFX' && x.w === 1600 && x.h === 520), 'the QR page is drawn');
+            const mainSrc = fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8');
+            assert(mainSrc.indexOf("process.env.MGU_RENDERER = 'software'") < mainSrc.indexOf("require('./kit/mgu')"), 'no GPU renderer connection for one still picture');
+
             hu.ui.comp('BTN_LAYOUT_POS').emit('action', {});
             await wait(20);
             assert(hu.stack.includes('LAYOUT_POS'), 'BTN_LAYOUT_POS must open LAYOUT_POS studio');
@@ -994,6 +1015,7 @@ function inBox(x, y, box) {
         } finally {
             if (hu.ctx && typeof hu.ctx.stop === 'function') hu.ctx.stop();
             if (prevIpc !== undefined) process.env.CLUSTER_INFO_DIR = prevIpc; else delete process.env.CLUSTER_INFO_DIR;
+            ['COCKPIT_LOGS_SOCK', 'COCKPIT_PATCH_SOCK', 'COCKPIT_REPORT_DIR'].forEach((k, i) => { if (prevReport[i] !== undefined) process.env[k] = prevReport[i]; else delete process.env[k]; });
             if (prevSock !== undefined) process.env.COCKPIT_PLUS_SOCKET = prevSock; else delete process.env.COCKPIT_PLUS_SOCKET;
             if (prevBench !== undefined) process.env.COCKPIT_PLUS_BENCH = prevBench; else delete process.env.COCKPIT_PLUS_BENCH;
             fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -5864,6 +5886,214 @@ function inBox(x, y, box) {
         } finally {
             fs.rmSync(tmpD, { recursive: true, force: true });
         }
+    });
+
+    /* Music dropout report: marks, link watch, the logs service, the map size, the QR page */
+    await test('report: LinkWatch notes a silent phone link only while music plays', () => {
+        const { LinkWatch, p2pRxBytes } = require(path.join(APP_DIR, 'dropout_report'));
+        const dev = 'Inter-|   Receive\n face |bytes\n  eth0: 999 1 0\np2p-wlan0-1: 5000 3 0 0 0 0 0 0 700 2\n p2p-wfd0-0:250 1 0\n';
+        assert.strictEqual(p2pRxBytes(dev), 5250);
+        assert.strictEqual(p2pRxBytes('  eth0: 1 2'), null);
+        const run = (steps) => {          // [KB/s, play] each half second
+            const w = new LinkWatch(), got = [];
+            let rx = 1e7, t = 0;
+            steps.forEach(([kb, play]) => { rx += kb * 512; t += 500; const e = w.sample(rx, play, 1e12 + t, t); if (e) got.push(e); });
+            return got;
+        };
+        const on = (n, kb, play) => Array.from({ length: n }, () => [kb, play || 'yes']);
+        const g = run([].concat(on(20, 40), on(4, 0), on(10, 40)));
+        assert.strictEqual(g.length, 1);
+        assert.strictEqual(g[0].type, 'silence');
+        assert.strictEqual(g[0].sec, 2.5);
+        assert.strictEqual(g[0].at, 1e12 + 10000, 'from when it went quiet');
+        assert.strictEqual(g[0].unsure, undefined);
+        assert.strictEqual(run([].concat(on(20, 40), on(1, 0), on(10, 40))).length, 0, 'one quiet sample is not reported');
+        assert.strictEqual(run([].concat(on(20, 40), on(4, 0), on(1, 0, 'no'), on(10, 40))).length, 0, 'a pause is not a dropout');
+        assert.strictEqual(run([].concat(on(20, 40), on(80, 0), on(10, 40))).length, 0, 'a phone that left is not a dropout');
+        assert.strictEqual(run([].concat(on(20, 1), on(6, 0), on(10, 1))).length, 0, 'an idle link is not watched');
+        assert.strictEqual(run([].concat(on(20, 40), on(4, -900), on(10, 40))).length, 0, 'counters that start again');
+        assert.strictEqual(run([].concat(on(20, 40, 'no'), on(8, 0, 'no'), on(10, 40, 'no'))).length, 0, 'music from another source');
+        const u = run([].concat(on(20, 40, 'maybe'), on(7, 0, 'maybe'), on(5, 0, 'stopped'), on(10, 40, 'maybe')));
+        assert.strictEqual(u.length, 1, 'only the HMI tells: its progress stops with the outage, which must not hide it');
+        assert.strictEqual(u[0].unsure, true, 'but it may have been a pause');
+        // every phase of a full outage: from 1.5 s on always seen
+        [1500, 2000, 2700].forEach((len) => {
+            for (let ph = 0; ph < 500; ph += 50) {
+                const w = new LinkWatch();
+                let n = 0;
+                for (let t = 500; t <= 20000; t += 500) {
+                    const cut = Math.max(0, Math.min(t, 10000 + ph + len) - (10000 + ph));
+                    if (w.sample(Math.round((t - cut) * 40), 'yes', t, t)) n++;
+                }
+                assert.strictEqual(n, 1, len + ' ms at phase ' + ph);
+            }
+        });
+    });
+
+    await test('report: a mark is kept, writes the files, saves once per press and survives a missing service', async () => {
+        const { DropoutReport } = require(path.join(APP_DIR, 'dropout_report'));
+        const tmpD = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-report-'));
+        const sockP = path.join(tmpD, 'logs.sock'), patchP = path.join(tmpD, 'patch.sock');
+        const out = path.join(tmpD, 'out');
+        fs.writeFileSync(path.join(tmpD, 'app.log'), 'line one\nline two\n');
+        const until = async (what, f) => { for (let i = 0; i < 1000; i++) { if (f()) return; await perfWait(10); } throw new Error('no ' + what); };
+        const mk = (extra) => new DropoutReport(Object.assign({ dataDir: tmpD, logFile: path.join(tmpD, 'app.log'), version: '9.9.9', settings: () => ({ a: 1 }), state: () => ({ map: 'x' }),
+            logsSock: sockP, patchSock: patchP, outDir: out, retryMs: 30, saveGapMs: 120, saveAckMs: 200, noServiceMs: 150, hideMs: 40 }, extra));
+        // no service: the event is kept, the save is given up, nothing hangs on
+        const r0 = mk();
+        r0.mark();
+        assert.strictEqual(r0.view().saving, true);
+        await until('giving up', () => r0.view().error === 'no-service' && !r0.view().saving);
+        assert.strictEqual(r0.logs.wanted, false, 'stops trying to connect');
+        r0.stop();
+        // the logs service (upstream's protocol): ignores a save too soon after another
+        let saves = 0, saving = false, ignore = 0, die = 0;
+        const conns = new Set();
+        const stateMsg = () => JSON.stringify({ ev: 'state', url: 'http://10.0.0.1:8475/abc/', saving, error: null, saved: saves && !saving ? 'woc-logs-x.tar.gz' : null, archives: saves ? [{ name: 'woc-logs-x.tar.gz', size: 2048, mtime: 1 }] : [] }) + '\n';
+        const all = () => conns.forEach((c) => c.write(stateMsg()));
+        const seen = [];
+        const srv = net.createServer((c) => {
+            conns.add(c); c.on('close', () => conns.delete(c)); c.on('error', () => {}); c.write(stateMsg());
+            c.on('data', () => {
+                if (ignore) { ignore--; return; }
+                seen.push(fs.readFileSync(path.join(out, 'report.txt'), 'utf8'));
+                saving = true; all();
+                if (die) { die--; saving = false; setTimeout(() => conns.forEach((x) => x.destroy()), 20); return; }     // killed at it
+                setTimeout(() => { saving = false; saves++; all(); }, 40);
+            });
+        });
+        await new Promise((res) => srv.listen(sockP, res));
+        const asked = [];
+        const psrv = net.createServer((c) => {
+            c.on('error', () => {});
+            const st = (size, pending, more) => c.write(JSON.stringify(Object.assign({ ev: 'status', busy: null, pending, cockpit_map_size: size, cockpit_map_planned: true }, more)) + '\n');
+            st('detail', null);
+            c.on('data', (d) => {
+                asked.push(JSON.parse(String(d)));
+                if (asked.length === 1) { st('detail', null, { state: 'error', reason: 'another change to / is running; try again' }); return; }
+                st('detail', null, { busy: 'carplay' });
+                setTimeout(() => st('large', 'apply'), 60);
+            });
+        });
+        await new Promise((res) => psrv.listen(patchP, res));
+        const { sizeNote, filesText } = require(path.join(APP_DIR, 'dropout_report'));
+        const en = (x) => x;
+        const r = mk();
+        assert.strictEqual(r.events.length, 1, 'the mark from the run before is still there');
+        r.page(true);
+        assert.strictEqual(filesText(r.view(), en).text, 'Connecting...', 'no answer yet is not "not installed"');
+        assert.strictEqual(sizeNote(r.view(), en), 'Connecting...');
+        await until('state', () => r.view().service && r.view().size);
+        ignore = 1;                       // the first save is not taken: asked again
+        r.mark();
+        r.mark();
+        await until('the save', () => saves === 1 && !r.view().saving);
+        const v = r.view();
+        assert.strictEqual(v.marks.length, 3);
+        assert.strictEqual(v.newest.name, 'woc-logs-x.tar.gz');
+        assert.strictEqual((seen[0].match(/Z mark /g) || []).length, 3, 'the report the archive takes has every mark');
+        assert(/Cockpit\+ 9\.9\.9/.test(seen[0]));
+        assert.strictEqual(fs.readFileSync(path.join(out, 'app.log'), 'utf8'), 'line one\nline two\n');
+        assert.strictEqual(fs.statSync(path.join(out, 'report.txt')).mode & 0o777, 0o644, 'the logs service can read it');
+        assert.strictEqual(fs.statSync(out).mode & 0o777, 0o755);
+        // the service is killed during a save: asked again, and no older file is passed off as the new one
+        fs.appendFileSync(path.join(tmpD, 'app.log'), 'cut\0\0\0\nend\n');
+        die = 1;
+        r.mark();
+        await until('the save after the crash', () => saves === 2 && !r.view().saving);
+        assert.strictEqual(r.view().error, null);
+        assert(/cut<NUL>\nend/.test(fs.readFileSync(path.join(out, 'app.log'), 'utf8')), 'no NUL: the service would drop the whole file');
+        // it takes no save any more: given up after a few, and said so
+        ignore = 99;
+        r.mark();
+        await until('giving up', () => !r.view().saving);
+        assert.strictEqual(r.view().error, 'failed');
+        assert.strictEqual(99 - ignore, 3, 'saves asked for');
+        // the map size: a change patchd could not make is told, not shown as made
+        assert.strictEqual(r.view().size, 'detail');
+        assert.strictEqual(r.toggleMapSize(), true);
+        assert.strictEqual(sizeNote(r.view(), en), 'Changing...', 'at once');
+        assert.strictEqual(r.toggleMapSize(), false, 'a second press meanwhile does nothing');
+        await until('the error', () => r.view().sizeError);
+        assert.strictEqual(r.view().size, 'detail');
+        assert(/^Not changed/.test(sizeNote(r.view(), en)));
+        assert.strictEqual(r.toggleMapSize(), true);
+        await until('the size', () => r.view().size === 'large');
+        assert.deepStrictEqual(asked, [{ cmd: 'cockpit-map-size', value: 'large' }, { cmd: 'cockpit-map-size', value: 'large' }]);
+        assert.strictEqual(sizeNote(r.view(), en), 'Restart the head unit to apply it');
+        // from one page to the next the HMI hides first: the connections stay
+        const c0 = r.logs.sock;
+        r.page(false); r.page(true);
+        await perfWait(80);
+        assert.strictEqual(r.logs.sock, c0);
+        assert(r.view().service);
+        r.page(false);
+        await until('closing', () => !r.logs.wanted && !r.patchd.wanted);
+        assert.strictEqual(r.toggleMapSize(), false, 'nothing to switch without patchd');
+        // many silences do not push the driver's marks out
+        const marks = r.view().marks.length;
+        for (let i = 0; i < 90; i++) r._add({ type: 'silence', at: i, sec: 2, before: 9000 });
+        assert.strictEqual(r.events.length, 60);
+        assert.strictEqual(r.view().marks.length, marks);
+        // our own files could not be written: the page says so
+        fs.writeFileSync(path.join(tmpD, 'file'), '');
+        const rf = mk({ outDir: path.join(tmpD, 'file', 'x') });
+        assert.strictEqual(rf.writeFiles(), false);
+        assert(/^Saved without/.test(filesText(Object.assign(rf.view(), { service: true, filesOk: false, newest: { name: 'n', size: 1 } }), en).text));
+        rf.stop();
+        r.stop(); srv.close(); psrv.close(); conns.forEach((c) => c.destroy());
+        fs.rmSync(tmpD, { recursive: true, force: true });
+    });
+
+    await test('report: the QR page draws the address readably, and says what is missing without it', () => {
+        const { drawQrPage, PAGE_W, PAGE_H } = require(path.join(APP_DIR, 'dropout_report'));
+        const qrK = require(path.join(KIT_RT, 'qr'));
+        const i18nK = require(path.join(KIT_RT, 'i18n'));
+        const url = 'http://192.168.43.1:8475/0123456789abcdef0123456789abcdef/';
+        const view = { service: true, saving: false, error: null, url, count: 1, newest: { name: 'woc-logs-x.tar.gz', size: 2048 }, filesOk: true, connecting: false, watchedMin: 5, marks: [1000], silences: [{ at: 1000, sec: 2 }], size: 'large', sizePlanned: true, sizePending: true };
+        const info = { version: '1.9.30', wifi: 'CarPlay Wi-Fi 2.4 GHz (2437 MHz)', wifiBand: '2.4', offsetMin: 480, nowMs: 86400000 * 3 };
+        const cv = drawQrPage(new Canvas(PAGE_W, PAGE_H), view, info, (x) => x);
+        const q = qrK.encode(Buffer.from(url), { ecl: 'M' });
+        const px = Math.floor(440 / (q.size + 8)), o = 40 + Math.floor((440 - q.size * px) / 2);
+        assert(px >= 7, 'modules big enough for a phone: ' + px + ' px');
+        for (let y = 0; y < q.size; y++) for (let x = 0; x < q.size; x++) {
+            const i = ((o + y * px + (px >> 1)) * PAGE_W + o + x * px + (px >> 1)) * 4;
+            assert.strictEqual(cv.d[i] < 128, q.get(x, y), 'module ' + x + ',' + y);
+        }
+        const { hms, silencesText } = require(path.join(APP_DIR, 'dropout_report'));
+        assert.strictEqual(hms(1000, 480, 2000), '08:00:01');
+        assert.strictEqual(hms(1000, 480, 86400000 * 3), '01-01 08:00:01', 'an earlier day is said');
+        assert.strictEqual(silencesText(Object.assign({}, view, { silences: [], watchedMin: 0 }), 1, String, (x) => x), '--', 'not watched is not "none"');
+        // nothing runs off the page or is cut, in the longest state, in any language
+        const long = Object.assign({}, view, { newest: { name: 'woc-logs-20261222T191201Z.tar.gz', size: 9e6 }, filesOk: false, marks: [1e3, 2e3, 3e3, 4e3], silences: [1e3, 2e3, 3e3].map((at) => ({ at, sec: 12.5, unsure: true })) });
+        const prevL = i18nK.getLanguage();
+        ['en', 'zh-CN', 'zh-TW'].forEach((lang) => {
+            i18nK.setLanguage(lang);
+            const c2 = new Canvas(PAGE_W, PAGE_H), tw = PAGE_W - 30 - 530, said = [];
+            const text = c2.text.bind(c2);
+            c2.text = (t, x, y, size, col, opts) => { if (x === 530) { said.push(t); assert(c2.textWidth(t, size, opts) <= tw && y <= 505, lang + ': ' + t); } return text(t, x, y, size, col, opts); };
+            drawQrPage(c2, long, info, i18nK.t);
+            assert(said.length >= 11, lang + ' lines: ' + said.length);
+            assert.strictEqual(said[said.length - 1], i18nK.t("2.4 GHz: the sound may cut out. Turn the iPhone's Wi-Fi off and on again"), lang + ': the advice whole');
+            assert(said.some((t) => t.indexOf('woc-logs-20261222T191201Z.tar.gz (8789 KB)') > 0), lang + ': the file name whole');
+            assert(said.some((t) => (t.match(/12\.5 s\?/g) || []).length === 3), lang + ': three silences whole');
+        });
+        i18nK.setLanguage(prevL);
+        const none = drawQrPage(new Canvas(PAGE_W, PAGE_H), Object.assign({}, view, { url: null }), info, (x) => x);
+        assert(!Buffer.from(none.d).equals(Buffer.from(cv.d)));
+        assert(none.d[(60 * PAGE_W + 60) * 4] < 128, 'no white code box without an address');
+        // every text of the two pages has a Chinese translation
+        const prev = i18nK.getLanguage();
+        ['zh-CN', 'zh-TW'].forEach((lang) => {
+            i18nK.setLanguage(lang);
+            const src = fs.readFileSync(path.join(APP_DIR, 'dropout_report.js'), 'utf8') + fs.readFileSync(path.join(APP_DIR, 'main.js'), 'utf8').split('function syncReport')[1].split("ui.onVisible(")[0];
+            const keys = [];
+            src.replace(/tr\('((?:[^'\\]|\\.)*)'\)/g, (m, k) => { keys.push(k.replace(/\\'/g, "'")); return m; });
+            keys.push('larger, as 0.9.22', 'more map', 'Newest file', 'Music dropouts', 'Music dropouts: record & QR code', 'Music just cut out: record and save', 'Show the QR code (download to a phone)');
+            assert(keys.length > 20, 'found the texts');
+            keys.forEach((k) => assert.notStrictEqual(i18nK.t(k), k, lang + ' has no "' + k + '"'));
+        });
+        i18nK.setLanguage(prev);
     });
 
     console.log('\nAll ' + passed + ' tests passed.');
